@@ -3750,9 +3750,6 @@ static int hls_read_header(AVFormatContext *s)
     }
 
     av_dict_set(&c->seg_format_opts, "prefer_hls_mpegts_pts", "1", 0);
-    /* A spliced ad can change the transport PIDs without changing the
-     * selected rendition. Keep the original streams across PMT updates. */
-    av_dict_set(&c->seg_format_opts, "merge_pmt_versions", "1", AV_DICT_DONT_OVERWRITE);
 
     /* Open the demuxer for each playlist */
     for (i = 0; i < c->n_playlists; i++) {
@@ -4175,6 +4172,39 @@ static int metadata_has_changed(const AVDictionary *current,
     return 0;
 }
 
+/* A new transport can change the program number, PID assignments and PMT
+ * order together. Flushing packets leaves the old MPEG-TS filters alive.
+ * Keep the HLS stream identities, but discover the new transport afresh. */
+static int restart_mpegts(AVFormatContext *s, struct playlist *pls)
+{
+    HLSContext *c = s->priv_data;
+    AVFormatContext *ctx = avformat_alloc_context();
+    AVDictionary *options = NULL;
+    int ret;
+
+    if (!ctx)
+        return AVERROR(ENOMEM);
+    ctx->pb = &pls->pb.pub;
+    ctx->io_open = nested_io_open;
+    ctx->flags |= s->flags & ~AVFMT_FLAG_CUSTOM_IO;
+    ctx->interrupt_callback = s->interrupt_callback;
+    ctx->probesize = pls->ctx->probesize;
+    ctx->max_analyze_duration = pls->ctx->max_analyze_duration;
+    if ((ret = ff_copy_whiteblacklists(ctx, s)) < 0 ||
+        (ret = av_dict_copy(&options, c->seg_format_opts, 0)) < 0) {
+        av_dict_free(&options);
+        avformat_free_context(ctx);
+        return ret;
+    }
+    ret = avformat_open_input(&ctx, pls->ctx->url, pls->ctx->iformat, &options);
+    av_dict_free(&options);
+    if (ret < 0)
+        return ret;
+    avformat_close_input(&pls->ctx);
+    pls->ctx = ctx;
+    return 0;
+}
+
 static int hls_read_packet(AVFormatContext *s, AVPacket *pkt)
 {
     HLSContext *c = s->priv_data;
@@ -4222,6 +4252,12 @@ static int hls_read_packet(AVFormatContext *s, AVPacket *pkt)
                         pb->eof_reached = 0;
                         pb->buf_end = pb->buf_ptr = pb->buffer;
                         pb->pos = 0;
+                        if (!strcmp(pls->ctx->iformat->name, "mpegts")) {
+                            ret = restart_mpegts(s, pls);
+                            if (ret < 0)
+                                return ret;
+                            continue;
+                        }
                         ff_read_frame_flush(pls->ctx);
                         for (unsigned j = 0; j < pls->ctx->nb_streams; j++)
                             ffstream(pls->ctx->streams[j])->pts_wrap_reference = AV_NOPTS_VALUE;
