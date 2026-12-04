@@ -3750,6 +3750,9 @@ static int hls_read_header(AVFormatContext *s)
     }
 
     av_dict_set(&c->seg_format_opts, "prefer_hls_mpegts_pts", "1", 0);
+    /* A spliced ad can change the transport PIDs without changing the
+     * selected rendition. Keep the original streams across PMT updates. */
+    av_dict_set(&c->seg_format_opts, "merge_pmt_versions", "1", AV_DICT_DONT_OVERWRITE);
 
     /* Open the demuxer for each playlist */
     for (i = 0; i < c->n_playlists; i++) {
