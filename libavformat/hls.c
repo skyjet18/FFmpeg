@@ -137,6 +137,7 @@ struct playlist {
     int input_read_done;
     int64_t input_end; /* end of the byte range requested on input, or -1 */
     int discontinuity_pending;
+    int restart_mpegts_pending;
     AVIOContext *input_next;
     int input_next_requested;
     int64_t input_next_end;
@@ -1743,6 +1744,12 @@ static void discontinuity_select(HLSContext *c, struct playlist *pls, int lookup
     pls->discontinuity_region_start = 1;
     if (!seg)
         return;
+    /* A seek or rendition switch can skip the boundary entirely. Defer
+     * opening the new transport until this playlist is actually read. */
+    if (lookup && pls->has_discontinuity && pls->ctx &&
+        seg->discontinuity_sequence != pls->active_discontinuity_sequence &&
+        !strcmp(pls->ctx->iformat->name, "mpegts"))
+        pls->restart_mpegts_pending = 1;
     if (lookup && pls->has_discontinuity &&
         (seg->discontinuity_sequence != pls->active_discontinuity_sequence ||
          pls->discontinuity_offset == AV_NOPTS_VALUE)) {
@@ -4172,6 +4179,39 @@ static int metadata_has_changed(const AVDictionary *current,
     return 0;
 }
 
+/* A new transport can change the program number, PID assignments and PMT
+ * order together. Flushing packets leaves the old MPEG-TS filters alive.
+ * Keep the HLS stream identities, but discover the new transport afresh. */
+static int restart_mpegts(AVFormatContext *s, struct playlist *pls)
+{
+    HLSContext *c = s->priv_data;
+    AVFormatContext *ctx = avformat_alloc_context();
+    AVDictionary *options = NULL;
+    int ret;
+
+    if (!ctx)
+        return AVERROR(ENOMEM);
+    ctx->pb = &pls->pb.pub;
+    ctx->io_open = nested_io_open;
+    ctx->flags |= s->flags & ~AVFMT_FLAG_CUSTOM_IO;
+    ctx->interrupt_callback = s->interrupt_callback;
+    ctx->probesize = pls->ctx->probesize;
+    ctx->max_analyze_duration = pls->ctx->max_analyze_duration;
+    if ((ret = ff_copy_whiteblacklists(ctx, s)) < 0 ||
+        (ret = av_dict_copy(&options, c->seg_format_opts, 0)) < 0) {
+        av_dict_free(&options);
+        avformat_free_context(ctx);
+        return ret;
+    }
+    ret = avformat_open_input(&ctx, pls->ctx->url, pls->ctx->iformat, &options);
+    av_dict_free(&options);
+    if (ret < 0)
+        return ret;
+    avformat_close_input(&pls->ctx);
+    pls->ctx = ctx;
+    return 0;
+}
+
 static int hls_read_packet(AVFormatContext *s, AVPacket *pkt)
 {
     HLSContext *c = s->priv_data;
@@ -4189,6 +4229,12 @@ static int hls_read_packet(AVFormatContext *s, AVPacket *pkt)
                 int64_t ts_diff;
                 AVRational tb;
                 struct segment *seg = NULL;
+                if (pls->restart_mpegts_pending) {
+                    ret = restart_mpegts(s, pls);
+                    if (ret < 0)
+                        return ret;
+                    pls->restart_mpegts_pending = 0;
+                }
                 if (pls->is_subtitle)
                     ret = read_subtitle_packet(pls, pls->pkt);
                 else
@@ -4219,6 +4265,10 @@ static int hls_read_packet(AVFormatContext *s, AVPacket *pkt)
                         pb->eof_reached = 0;
                         pb->buf_end = pb->buf_ptr = pb->buffer;
                         pb->pos = 0;
+                        if (!strcmp(pls->ctx->iformat->name, "mpegts")) {
+                            pls->restart_mpegts_pending = 1;
+                            continue;
+                        }
                         ff_read_frame_flush(pls->ctx);
                         for (unsigned j = 0; j < pls->ctx->nb_streams; j++)
                             ffstream(pls->ctx->streams[j])->pts_wrap_reference = AV_NOPTS_VALUE;
