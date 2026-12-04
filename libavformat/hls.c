@@ -137,6 +137,7 @@ struct playlist {
     int input_read_done;
     int64_t input_end; /* end of the byte range requested on input, or -1 */
     int discontinuity_pending;
+    int restart_mpegts_pending;
     AVIOContext *input_next;
     int input_next_requested;
     int64_t input_next_end;
@@ -1743,6 +1744,12 @@ static void discontinuity_select(HLSContext *c, struct playlist *pls, int lookup
     pls->discontinuity_region_start = 1;
     if (!seg)
         return;
+    /* A seek or rendition switch can skip the boundary entirely. Defer
+     * opening the new transport until this playlist is actually read. */
+    if (lookup && pls->has_discontinuity && pls->ctx &&
+        seg->discontinuity_sequence != pls->active_discontinuity_sequence &&
+        !strcmp(pls->ctx->iformat->name, "mpegts"))
+        pls->restart_mpegts_pending = 1;
     if (lookup && pls->has_discontinuity &&
         (seg->discontinuity_sequence != pls->active_discontinuity_sequence ||
          pls->discontinuity_offset == AV_NOPTS_VALUE)) {
@@ -4222,6 +4229,12 @@ static int hls_read_packet(AVFormatContext *s, AVPacket *pkt)
                 int64_t ts_diff;
                 AVRational tb;
                 struct segment *seg = NULL;
+                if (pls->restart_mpegts_pending) {
+                    ret = restart_mpegts(s, pls);
+                    if (ret < 0)
+                        return ret;
+                    pls->restart_mpegts_pending = 0;
+                }
                 if (pls->is_subtitle)
                     ret = read_subtitle_packet(pls, pls->pkt);
                 else
@@ -4253,9 +4266,7 @@ static int hls_read_packet(AVFormatContext *s, AVPacket *pkt)
                         pb->buf_end = pb->buf_ptr = pb->buffer;
                         pb->pos = 0;
                         if (!strcmp(pls->ctx->iformat->name, "mpegts")) {
-                            ret = restart_mpegts(s, pls);
-                            if (ret < 0)
-                                return ret;
+                            pls->restart_mpegts_pending = 1;
                             continue;
                         }
                         ff_read_frame_flush(pls->ctx);
