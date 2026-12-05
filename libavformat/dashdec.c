@@ -113,6 +113,17 @@ struct representation {
     int64_t fragment_timescale;
 
     int64_t presentation_timeoffset;
+    /* the Period whose segments this representation reads, in ms from
+     * availabilityStartTime (live) or from the start of the presentation */
+    int64_t period_start;
+    int64_t period_duration; /* ms, -1 while the Period is open */
+    /* several Periods: the media time of the Period read now, and of the
+     * Period that was read first, as presentation time minus media time (in
+     * AV_TIME_BASE); the packets are shifted by the difference */
+    int64_t part_offset;
+    int64_t ts_base;
+    char *match_id;   /* id and language for finding the representation in */
+    char *match_lang; /* another Period (rep->id and rep->lang move to the stream) */
 
     int64_t cur_seq_no;
     int64_t cur_seg_offset;
@@ -142,6 +153,28 @@ struct representation {
     char *cenc_pssh; /* base64 pssh boxes of the ContentProtection elements, comma separated */
     char *cenc_kid; /* default_KID of a ContentProtection element, as hex */
     enum AVMediaType type;
+
+    /* several Periods: the first packet of a Period is checked against it
+     * (part_checked); a Period whose media time does not match its
+     * presentationTimeOffset is joined to the end of the last packet
+     * (last_end, in the time of the shifted packets) and not trimmed */
+    int part_checked;
+    int part_trusted;
+    int64_t part_shift; /* AV_TIME_BASE */
+    int64_t last_end;
+};
+
+/* A Period of a manifest with several of them. Its representations only
+ * hold the addresses of the segments; they are never opened. */
+struct period {
+    int64_t start;    /* ms */
+    int64_t duration; /* ms, -1 while it is open */
+    int n_videos;
+    struct representation **videos;
+    int n_audios;
+    struct representation **audios;
+    int n_subtitles;
+    struct representation **subtitles;
 };
 
 typedef struct DASHContext {
@@ -172,6 +205,17 @@ typedef struct DASHContext {
     /* Period Attribute */
     uint64_t period_duration;
     uint64_t period_start;
+    int n_periods; /* Periods in the last manifest */
+    /* the Period that is parsed, in ms (rep->period_start, rep->period_duration) */
+    int64_t cur_period_start;
+    int64_t cur_period_duration;
+    /* A manifest with several Periods: all of them, in the order of the
+     * manifest. Set once a manifest has had several Periods, also when a
+     * later one has only one. c->videos, c->audios and c->subtitles are then
+     * the representations that are read, each in one of the Periods. */
+    int multi_period;
+    int n_period_list;
+    struct period **period_list;
 
     /* AdaptationSet Attribute */
     char *adaptionset_lang;
@@ -329,6 +373,38 @@ static uint32_t get_duration_insec(AVFormatContext *s, const char *duration)
     return  ((days * 24 + hours) * 60 + mins) * 60 + secs;
 }
 
+/* ISO-8601 duration in ms, with the fraction of the seconds; -1 if it
+ * cannot be read. Period starts of live manifests are hours since 1970. */
+static int64_t get_duration_inms(const char *duration)
+{
+    double total = 0;
+    const char *ptr = duration;
+
+    while (ptr && *ptr) {
+        double value;
+        char type;
+        int size = 0;
+
+        if (*ptr == 'P' || *ptr == 'T') {
+            ptr++;
+            continue;
+        }
+        if (sscanf(ptr, "%lf%c%n", &value, &type, &size) != 2 || size <= 0)
+            return -1;
+        switch (type) {
+        case 'D': total += value * 86400; break;
+        case 'H': total += value * 3600;  break;
+        case 'M': total += value * 60;    break;
+        case 'S': total += value;         break;
+        default:  break;
+        }
+        ptr += size;
+    }
+    if (!(total >= 0 && total < INT64_MAX / 1000))
+        return -1;
+    return (int64_t)(total * 1000 + 0.5);
+}
+
 static int64_t get_segment_start_time_based_on_timeline(struct representation *pls, int64_t cur_seq_no)
 {
     int64_t start_time = 0;
@@ -446,6 +522,8 @@ static void free_representation(struct representation *pls)
     av_freep(&pls->dependencyid);
     av_freep(&pls->codecs);
     av_freep(&pls->id);
+    av_freep(&pls->match_id);
+    av_freep(&pls->match_lang);
     av_freep(&pls->cenc_decryption_key);
     av_freep(&pls->cenc_decryption_keys);
     av_freep(&pls->cenc_pssh);
@@ -486,6 +564,28 @@ static void free_subtitle_list(DASHContext *c)
     }
     av_freep(&c->subtitles);
     c->n_subtitles = 0;
+}
+
+static void free_period(struct period *p)
+{
+    for (int i = 0; i < p->n_videos; i++)
+        free_representation(p->videos[i]);
+    for (int i = 0; i < p->n_audios; i++)
+        free_representation(p->audios[i]);
+    for (int i = 0; i < p->n_subtitles; i++)
+        free_representation(p->subtitles[i]);
+    av_freep(&p->videos);
+    av_freep(&p->audios);
+    av_freep(&p->subtitles);
+    av_free(p);
+}
+
+static void free_period_list(struct period ***list, int *n)
+{
+    for (int i = 0; i < *n; i++)
+        free_period((*list)[i]);
+    av_freep(list);
+    *n = 0;
 }
 
 static int same_http_host(AVIOContext *pb, const char *url)
@@ -1244,6 +1344,8 @@ static int parse_manifest_representation(AVFormatContext *s, const char *url,
     }
 
     rep->parent = s;
+    rep->period_start = c->cur_period_start;
+    rep->period_duration = c->cur_period_duration;
     rep->type = type;
     rep->first_pts = type == AVMEDIA_TYPE_SUBTITLE ? INT64_C(0) : INT64_MIN; // PTS correction is needed only for non subtitle stream
     representation_segmenttemplate_node = find_child_node_by_name(representation_node, "SegmentTemplate");
@@ -1647,6 +1749,32 @@ static int parse_programinformation(AVFormatContext *s, xmlNodePtr node)
     return 0;
 }
 
+/* The AdaptationSets of a Period into c->videos, c->audios and c->subtitles. */
+static int parse_period(AVFormatContext *s, const char *url, xmlNodePtr period_node,
+                        xmlNodePtr mpd_baseurl_node)
+{
+    xmlNodePtr period_baseurl_node = NULL;
+    xmlNodePtr period_segmenttemplate_node = NULL;
+    xmlNodePtr period_segmentlist_node = NULL;
+    int ret = 0;
+
+    for (xmlNodePtr node = xmlFirstElementChild(period_node); node; node = xmlNextElementSibling(node)) {
+        if (!av_strcasecmp(node->name, "BaseURL")) {
+            period_baseurl_node = node;
+        } else if (!av_strcasecmp(node->name, "SegmentTemplate")) {
+            period_segmenttemplate_node = node;
+        } else if (!av_strcasecmp(node->name, "SegmentList")) {
+            period_segmentlist_node = node;
+        } else if (!av_strcasecmp(node->name, "AdaptationSet")) {
+            ret = parse_manifest_adaptationset(s, url, node, mpd_baseurl_node, period_baseurl_node,
+                                               period_segmenttemplate_node, period_segmentlist_node);
+            if (ret == AVERROR(ENOMEM))
+                return ret;
+        }
+    }
+    return 0;
+}
+
 static int parse_manifest(AVFormatContext *s, const char *url, AVIOContext *in)
 {
     DASHContext *c = s->priv_data;
@@ -1660,14 +1788,14 @@ static int parse_manifest(AVFormatContext *s, const char *url, AVIOContext *in)
     xmlNodePtr period_node = NULL;
     xmlNodePtr tmp_node = NULL;
     xmlNodePtr mpd_baseurl_node = NULL;
-    xmlNodePtr period_baseurl_node = NULL;
-    xmlNodePtr period_segmenttemplate_node = NULL;
-    xmlNodePtr period_segmentlist_node = NULL;
-    xmlNodePtr adaptionset_node = NULL;
     xmlAttrPtr attr = NULL;
     char *val  = NULL;
     uint32_t period_duration_sec = 0;
     uint32_t period_start_sec = 0;
+    /* every Period: its node, start and duration in ms (-1: not given) */
+    struct period_info { xmlNodePtr node; int64_t start, duration; } *periods = NULL;
+    int n_periods = 0;
+    int64_t mpd_duration = 0;
 
     if (!in && c->http_persistent && ishttp((char *)url)) {
         /* manifest refresh: keep one connection open for all reloads */
@@ -1780,12 +1908,24 @@ static int parse_manifest(AVFormatContext *s, const char *url, AVIOContext *in)
             mpd_baseurl_node = xmlNewNode(NULL, "BaseURL");
         }
 
-        // at now we can handle only one period, with the longest duration
+        /* One Period: the one with the longest duration, as before. Several
+         * Periods: all of them (parse_period() for each). */
+        mpd_duration = c->media_presentation_duration;
         node = xmlFirstElementChild(node);
         while (node) {
             if (!av_strcasecmp(node->name, "Period")) {
+                struct period_info *grown;
                 period_duration_sec = 0;
                 period_start_sec = 0;
+                grown = av_realloc_array(periods, n_periods + 1, sizeof(*periods));
+                if (!grown) {
+                    ret = AVERROR(ENOMEM);
+                    goto cleanup;
+                }
+                periods = grown;
+                periods[n_periods].node = node;
+                periods[n_periods].start = -1;
+                periods[n_periods].duration = -1;
                 attr = node->properties;
                 while (attr) {
                     val = xmlGetProp(node, attr->name);
@@ -1795,17 +1935,20 @@ static int parse_manifest(AVFormatContext *s, const char *url, AVIOContext *in)
                     }
                     if (!av_strcasecmp(attr->name, "duration")) {
                         period_duration_sec = get_duration_insec(s, val);
+                        periods[n_periods].duration = get_duration_inms(val);
                     } else if (!av_strcasecmp(attr->name, "start")) {
                         period_start_sec    = get_duration_insec(s, val);
+                        periods[n_periods].start = get_duration_inms(val);
                     }
                     attr = attr->next;
                     xmlFree(val);
                 }
+                n_periods++;
                 if ((period_duration_sec) >= (c->period_duration)) {
                     period_node = node;
                     c->period_duration = period_duration_sec;
                     c->period_start = period_start_sec;
-                    if (c->period_start > 0)
+                    if (c->period_start > 0 && !c->is_live)
                         c->media_presentation_duration = c->period_duration;
                 }
             } else if (!av_strcasecmp(node->name, "ProgramInformation")) {
@@ -1845,26 +1988,78 @@ static int parse_manifest(AVFormatContext *s, const char *url, AVIOContext *in)
             }
             node = xmlNextElementSibling(node);
         }
+        c->n_periods = n_periods;
         if (!period_node) {
             av_log(s, AV_LOG_ERROR, "Unable to parse '%s' - missing Period node\n", url);
             ret = AVERROR_INVALIDDATA;
             goto cleanup;
         }
 
-        adaptionset_node = xmlFirstElementChild(period_node);
-        while (adaptionset_node) {
-            if (!av_strcasecmp(adaptionset_node->name, "BaseURL")) {
-                period_baseurl_node = adaptionset_node;
-            } else if (!av_strcasecmp(adaptionset_node->name, "SegmentTemplate")) {
-                period_segmenttemplate_node = adaptionset_node;
-            } else if (!av_strcasecmp(adaptionset_node->name, "SegmentList")) {
-                period_segmentlist_node = adaptionset_node;
-            } else if (!av_strcasecmp(adaptionset_node->name, "AdaptationSet")) {
-                parse_manifest_adaptationset(s, url, adaptionset_node, mpd_baseurl_node, period_baseurl_node, period_segmenttemplate_node, period_segmentlist_node);
+        /* starts and durations (ISO/IEC 23009-1 5.3.2.1): a missing start
+         * follows the previous Period, a missing duration ends at the next
+         * Period or at the end of the presentation */
+        for (int i = 0; i < n_periods; i++) {
+            if (periods[i].start < 0)
+                periods[i].start = !i ? 0 : periods[i - 1].duration >= 0 ?
+                                   periods[i - 1].start + periods[i - 1].duration : -1;
+            if (periods[i].start < 0) /* nothing to count from: right after the previous one */
+                periods[i].start = periods[i - 1].start;
+        }
+        for (int i = 0; i < n_periods; i++) {
+            if (periods[i].duration >= 0)
+                continue;
+            if (i + 1 < n_periods && periods[i + 1].start >= periods[i].start)
+                periods[i].duration = periods[i + 1].start - periods[i].start;
+            else if (i + 1 == n_periods && !c->is_live && mpd_duration > 0)
+                periods[i].duration = FFMAX(mpd_duration * 1000 - periods[i].start, 0);
+        }
+
+        if (n_periods > 1)
+            c->multi_period = 1;
+        if (!c->multi_period) {
+            for (int i = 0; i < n_periods; i++) {
+                if (periods[i].node == period_node) {
+                    c->cur_period_start = periods[i].start;
+                    c->cur_period_duration = periods[i].duration;
+                }
             }
-            adaptionset_node = xmlNextElementSibling(adaptionset_node);
+            parse_period(s, url, period_node, mpd_baseurl_node);
+        } else {
+            /* all Periods, the duration is the one of the presentation */
+            c->media_presentation_duration = mpd_duration;
+            if (!c->is_live && !mpd_duration && periods[n_periods - 1].duration >= 0)
+                c->media_presentation_duration = (periods[n_periods - 1].start +
+                                                  periods[n_periods - 1].duration + 999) / 1000;
+            for (int i = 0; i < n_periods; i++) {
+                struct period *p = av_mallocz(sizeof(*p));
+                if (!p) {
+                    ret = AVERROR(ENOMEM);
+                    goto cleanup;
+                }
+                c->cur_period_start = periods[i].start;
+                c->cur_period_duration = periods[i].duration;
+                c->videoRepIdx = 0;
+                c->audioRepIdx = 0;
+                ret = parse_period(s, url, periods[i].node, mpd_baseurl_node);
+                p->start = periods[i].start;
+                p->duration = periods[i].duration;
+                FFSWAP(int, p->n_videos, c->n_videos);
+                FFSWAP(struct representation **, p->videos, c->videos);
+                FFSWAP(int, p->n_audios, c->n_audios);
+                FFSWAP(struct representation **, p->audios, c->audios);
+                FFSWAP(int, p->n_subtitles, c->n_subtitles);
+                FFSWAP(struct representation **, p->subtitles, c->subtitles);
+                if (ret >= 0)
+                    ret = av_dynarray_add_nofree(&c->period_list, &c->n_period_list, p);
+                if (ret < 0) {
+                    free_period(p);
+                    goto cleanup;
+                }
+            }
+            av_log(s, AV_LOG_VERBOSE, "manifest with %d periods\n", n_periods);
         }
 cleanup:
+        av_free(periods);
         /*free the document */
         xmlFreeDoc(doc);
         xmlCleanupParser();
@@ -1982,6 +2177,15 @@ static int64_t duration_live_delay(DASHContext *c, struct representation *pls)
                                               pls->fragment_timescale, AV_ROUND_UP));
 }
 
+/* Seconds of a live presentation since the start of the Period of pls:
+ * a SegmentTemplate with a duration numbers its segments from there
+ * (ISO/IEC 23009-1 5.3.9.5.3), startNumber being the first one. */
+static int64_t live_elapsed(DASHContext *c, struct representation *pls)
+{
+    int64_t ms = av_gettime() / 1000 - c->availability_start_time * 1000 - pls->period_start;
+    return ms >= 0 ? ms / 1000 : -((-ms + 999) / 1000);
+}
+
 static int64_t calc_cur_seg_no(AVFormatContext *s, struct representation *pls)
 {
     DASHContext *c = s->priv_data;
@@ -2014,7 +2218,7 @@ static int64_t calc_cur_seg_no(AVFormatContext *s, struct representation *pls)
         } else if (pls->fragment_duration){
             av_log(s, AV_LOG_TRACE, "in fragment_duration mode fragment_timescale = %"PRId64", presentation_timeoffset = %"PRId64"\n", pls->fragment_timescale, pls->presentation_timeoffset);
             if (pls->presentation_timeoffset) {
-                num = pls->first_seq_no + ((get_current_time_in_sec() - c->availability_start_time) * pls->fragment_timescale) / pls->fragment_duration - c->min_buffer_time;
+                num = pls->first_seq_no + ((live_elapsed(c, pls)) * pls->fragment_timescale) / pls->fragment_duration - c->min_buffer_time;
             } else if (c->publish_time > 0 && !c->availability_start_time) {
                 if (c->min_buffer_time) {
                     num = pls->first_seq_no + (((c->publish_time + pls->fragment_duration) - c->suggested_presentation_delay) * pls->fragment_timescale) / pls->fragment_duration - c->min_buffer_time;
@@ -2022,7 +2226,7 @@ static int64_t calc_cur_seg_no(AVFormatContext *s, struct representation *pls)
                     num = pls->first_seq_no + (((c->publish_time - c->time_shift_buffer_depth + pls->fragment_duration) - c->suggested_presentation_delay) * pls->fragment_timescale) / pls->fragment_duration;
                 }
             } else {
-                int64_t elapsed = get_current_time_in_sec() - c->availability_start_time;
+                int64_t elapsed = live_elapsed(c, pls);
                 int64_t delay = duration_live_delay(c, pls);
                 elapsed = elapsed > delay ? elapsed - delay : 0;
                 num = pls->first_seq_no + av_rescale_rnd(elapsed, pls->fragment_timescale,
@@ -2042,7 +2246,7 @@ static int64_t calc_min_seg_no(AVFormatContext *s, struct representation *pls)
 
     if (c->is_live && pls->fragment_duration) {
         av_log(s, AV_LOG_TRACE, "in live mode\n");
-        num = pls->first_seq_no + (((get_current_time_in_sec() - c->availability_start_time) - c->time_shift_buffer_depth) * pls->fragment_timescale) / pls->fragment_duration;
+        num = pls->first_seq_no + (((live_elapsed(c, pls)) - c->time_shift_buffer_depth) * pls->fragment_timescale) / pls->fragment_duration;
     } else {
         num = pls->first_seq_no;
     }
@@ -2060,7 +2264,10 @@ static int64_t calc_max_seg_no(struct representation *pls, DASHContext *c)
         num = pls->first_seq_no + pls->n_timelines - 1;
         for (i = 0; i < pls->n_timelines; i++) {
             if (pls->timelines[i]->repeat == -1) {
-                num = pls->timelines[i]->duration ? av_rescale(c->period_duration, pls->fragment_timescale, pls->timelines[i]->duration) : pls->first_seq_no;
+                if (c->multi_period && pls->period_duration >= 0)
+                    num = pls->timelines[i]->duration ? av_rescale(pls->period_duration, pls->fragment_timescale, pls->timelines[i]->duration * 1000) : pls->first_seq_no;
+                else
+                    num = pls->timelines[i]->duration ? av_rescale(c->period_duration, pls->fragment_timescale, pls->timelines[i]->duration) : pls->first_seq_no;
             } else {
                 num += pls->timelines[i]->repeat;
             }
@@ -2069,9 +2276,19 @@ static int64_t calc_max_seg_no(struct representation *pls, DASHContext *c)
         /* The newest segment that is complete. The segment the clock is in
          * is still being produced: it is there when its duration has
          * passed, a request before that is answered with 404. */
-        num = pls->first_seq_no + (((get_current_time_in_sec() - c->availability_start_time)) * pls->fragment_timescale)  / pls->fragment_duration - 1;
+        num = pls->first_seq_no + (((live_elapsed(c, pls))) * pls->fragment_timescale)  / pls->fragment_duration - 1;
+        /* a Period that has ended: its last segment */
+        if (c->multi_period && pls->period_duration >= 0)
+            num = FFMIN(num, pls->first_seq_no - 1 +
+                        av_rescale_rnd(pls->period_duration, pls->fragment_timescale,
+                                       pls->fragment_duration * 1000, AV_ROUND_UP));
     } else if (pls->fragment_duration) {
-        num = pls->first_seq_no + av_rescale_rnd(1, c->media_presentation_duration * pls->fragment_timescale, pls->fragment_duration, AV_ROUND_UP);
+        if (c->multi_period && pls->period_duration >= 0)
+            num = pls->first_seq_no - 1 +
+                  av_rescale_rnd(pls->period_duration, pls->fragment_timescale,
+                                 pls->fragment_duration * 1000, AV_ROUND_UP);
+        else
+            num = pls->first_seq_no + av_rescale_rnd(1, c->media_presentation_duration * pls->fragment_timescale, pls->fragment_duration, AV_ROUND_UP);
     }
 
     return num;
@@ -2134,6 +2351,382 @@ static int64_t refreshed_seq_no(DASHContext *c, struct representation *old, stru
     return seq_no;
 }
 
+/* A live SegmentTemplate with a duration whose refreshed manifest names
+ * another current Period (ad break, programme change): once the next
+ * segment of rep_dest lies at or after the start of that Period, rep_dest
+ * goes on with the template, numbers and initialization section of
+ * rep_src. Before that it stays in its Period; a later refresh switches. */
+static void move_period(struct representation *rep_src, struct representation *rep_dest, DASHContext *c)
+{
+    int64_t next, start, num;
+    const char *old_init, *new_init;
+
+    if (rep_src->period_start == rep_dest->period_start ||
+        rep_src->fragment_duration <= 0 || rep_src->fragment_timescale <= 0 ||
+        rep_dest->fragment_duration <= 0 || rep_dest->fragment_timescale <= 0)
+        return;
+    /* media time of the next segment and the start of the new Period, in AV_TIME_BASE */
+    next = rep_dest->period_start * 1000 +
+           av_rescale(FFMAX(rep_dest->cur_seq_no - rep_dest->first_seq_no, 0),
+                      rep_dest->fragment_duration * AV_TIME_BASE, rep_dest->fragment_timescale);
+    start = rep_src->period_start * 1000;
+    if (next < start)
+        return;
+    num = rep_src->first_seq_no + av_rescale(next - start, rep_src->fragment_timescale,
+                                             rep_src->fragment_duration * AV_TIME_BASE);
+
+    old_init = rep_dest->init_section ? rep_dest->init_section->url : NULL;
+    new_init = rep_src->init_section ? rep_src->init_section->url : NULL;
+    if (!old_init != !new_init || (old_init && strcmp(old_init, new_init))) {
+        /* another initialization section: read it before the next segment */
+        av_freep(&rep_dest->init_sec_buf);
+        rep_dest->init_sec_buf_size = 0;
+        rep_dest->init_sec_data_len = 0;
+        rep_dest->init_sec_buf_read_offset = 0;
+    }
+    FFSWAP(char *, rep_dest->url_template, rep_src->url_template);
+    FFSWAP(struct fragment *, rep_dest->init_section, rep_src->init_section);
+    av_log(rep_dest->parent, AV_LOG_VERBOSE,
+           "new period from %"PRId64" ms: segment %"PRId64" -> %"PRId64"\n",
+           rep_src->period_start, rep_dest->cur_seq_no, num);
+    rep_dest->first_seq_no = rep_src->first_seq_no;
+    rep_dest->start_number = rep_src->start_number;
+    rep_dest->presentation_timeoffset = rep_src->presentation_timeoffset;
+    rep_dest->fragment_duration = rep_src->fragment_duration;
+    rep_dest->fragment_timescale = rep_src->fragment_timescale;
+    rep_dest->period_start = rep_src->period_start;
+    rep_dest->period_duration = rep_src->period_duration;
+    rep_dest->cur_seq_no = num;
+}
+
+/*
+ * Manifests with several Periods (c->multi_period): a static one is read
+ * from its first Period to its last, a live one goes on into the next
+ * Period when the one it reads has ended. The representations that are
+ * read (c->videos, c->audios, c->subtitles) stay the same; for each Period
+ * they take the segments of the representation of that Period that matches
+ * them (match_rep()). The timestamps of the packets are shifted to the
+ * presentation time (ISO/IEC 23009-1 5.3.9.6: Period start plus media time
+ * minus presentationTimeOffset), relative to the Period read first, so that
+ * they run on across the Periods.
+ */
+
+/* presentation time minus media time of the Period of pls, in AV_TIME_BASE */
+static int64_t rep_part_offset(const struct representation *pls)
+{
+    int64_t pto = pls->fragment_timescale > 0 ?
+                  av_rescale(pls->presentation_timeoffset, AV_TIME_BASE, pls->fragment_timescale) : 0;
+    return av_sat_sub64(pls->period_start * 1000, pto);
+}
+
+/* The representation of Period p for pls: the one with the same id, else
+ * the one with the same language and the nearest bandwidth, else the one
+ * with the nearest bandwidth. */
+static struct representation *match_rep(const struct period *p, const struct representation *pls)
+{
+    struct representation **reps = NULL, *best = NULL;
+    int n = 0;
+
+    switch (pls->type) {
+    case AVMEDIA_TYPE_VIDEO:    reps = p->videos;    n = p->n_videos;    break;
+    case AVMEDIA_TYPE_AUDIO:    reps = p->audios;    n = p->n_audios;    break;
+    case AVMEDIA_TYPE_SUBTITLE: reps = p->subtitles; n = p->n_subtitles; break;
+    default: return NULL;
+    }
+    for (int i = 0; i < n; i++)
+        if (pls->match_id && reps[i]->id && !strcmp(pls->match_id, reps[i]->id))
+            return reps[i];
+    for (int pass = 0; pass < 2 && !best; pass++) {
+        for (int i = 0; i < n; i++) {
+            if (!pass && (!pls->match_lang || !reps[i]->lang ||
+                          av_strcasecmp(pls->match_lang, reps[i]->lang)))
+                continue;
+            if (!best || FFABS((int64_t)reps[i]->bandwidth - pls->bandwidth) <
+                         FFABS((int64_t)best->bandwidth - pls->bandwidth))
+                best = reps[i];
+        }
+    }
+    return best;
+}
+
+static struct period *period_at(DASHContext *c, int64_t start)
+{
+    for (int i = 0; i < c->n_period_list; i++)
+        if (c->period_list[i]->start == start)
+            return c->period_list[i];
+    return NULL;
+}
+
+/* the representation for pls in the first Period after the one it reads */
+static struct representation *next_part_rep(DASHContext *c, const struct representation *pls)
+{
+    struct period *next = NULL;
+    struct representation *rep = NULL;
+
+    if (!c->multi_period)
+        return NULL;
+    for (int i = 0; i < c->n_period_list; i++) {
+        struct period *p = c->period_list[i];
+        struct representation *r;
+        if (p->start <= pls->period_start || (next && p->start >= next->start))
+            continue;
+        if ((r = match_rep(p, pls))) {
+            next = p;
+            rep = r;
+        }
+    }
+    return rep;
+}
+
+static struct fragment *dup_fragment(const struct fragment *src)
+{
+    struct fragment *seg = av_memdup(src, sizeof(*src));
+
+    if (!seg)
+        return NULL;
+    seg->url = NULL;
+    if (src->url && !(seg->url = av_strdup(src->url)))
+        av_freep(&seg);
+    return seg;
+}
+
+/* The segments of src, a representation of another Period, for dest. */
+static int load_part(DASHContext *c, struct representation *dest, const struct representation *src)
+{
+    char *url_template = NULL;
+    struct fragment *init = NULL, **fragments = NULL;
+    struct timeline **timelines = NULL;
+    int n_fragments = 0, n_timelines = 0, same_init, i;
+
+    if (src->url_template && !(url_template = av_strdup(src->url_template)))
+        goto fail;
+    if (src->init_section && !(init = dup_fragment(src->init_section)))
+        goto fail;
+    for (i = 0; i < src->n_fragments; i++) {
+        struct fragment *seg = dup_fragment(src->fragments[i]);
+        if (!seg || av_dynarray_add_nofree(&fragments, &n_fragments, seg) < 0) {
+            free_fragment(&seg);
+            goto fail;
+        }
+    }
+    for (i = 0; i < src->n_timelines; i++) {
+        struct timeline *tl = av_memdup(src->timelines[i], sizeof(*tl));
+        if (!tl || av_dynarray_add_nofree(&timelines, &n_timelines, tl) < 0) {
+            av_free(tl);
+            goto fail;
+        }
+    }
+
+    same_init = !dest->init_section == !init &&
+                (!init || (!dest->init_section->url == !init->url &&
+                           (!init->url || !strcmp(dest->init_section->url, init->url)) &&
+                           dest->init_section->url_offset == init->url_offset &&
+                           dest->init_section->size == init->size));
+    av_freep(&dest->url_template);
+    free_fragment(&dest->init_section);
+    free_fragment_list(dest);
+    free_timelines_list(dest);
+    dest->url_template = url_template;
+    dest->init_section = init;
+    dest->fragments    = fragments;
+    dest->n_fragments  = n_fragments;
+    dest->timelines    = timelines;
+    dest->n_timelines  = n_timelines;
+    if (!same_init) {
+        /* another initialization section: read it before the next segment */
+        av_freep(&dest->init_sec_buf);
+        dest->init_sec_buf_size = 0;
+        dest->init_sec_data_len = 0;
+        dest->init_sec_buf_read_offset = 0;
+    }
+    dest->first_seq_no            = src->first_seq_no;
+    dest->start_number            = src->start_number;
+    dest->fragment_duration       = src->fragment_duration;
+    dest->fragment_timescale      = src->fragment_timescale;
+    dest->presentation_timeoffset = src->presentation_timeoffset;
+    dest->period_start            = src->period_start;
+    dest->period_duration         = src->period_duration;
+    dest->last_seq_no             = src->last_seq_no ? src->last_seq_no : calc_max_seg_no(dest, c);
+    dest->part_offset             = rep_part_offset(dest);
+    dest->part_checked            = 0;
+    return 0;
+
+fail:
+    av_free(url_template);
+    free_fragment(&init);
+    for (i = 0; i < n_fragments; i++)
+        free_fragment(&fragments[i]);
+    av_free(fragments);
+    for (i = 0; i < n_timelines; i++)
+        av_free(timelines[i]);
+    av_free(timelines);
+    return AVERROR(ENOMEM);
+}
+
+/* A representation to read, made from one of a Period. */
+static struct representation *clone_rep(DASHContext *c, const struct representation *src)
+{
+    struct representation *rep = av_mallocz(sizeof(*rep));
+
+    if (!rep)
+        return NULL;
+    rep->parent    = src->parent;
+    rep->type      = src->type;
+    rep->bandwidth = src->bandwidth;
+    rep->framerate = src->framerate;
+    rep->first_pts = src->first_pts;
+#define DUP_STR(dst, s) if ((s) && !(rep->dst = av_strdup(s))) goto fail
+    DUP_STR(id, src->id);
+    DUP_STR(lang, src->lang);
+    DUP_STR(match_id, src->id);
+    DUP_STR(match_lang, src->lang);
+    DUP_STR(dependencyid, src->dependencyid);
+    DUP_STR(codecs, src->codecs);
+    DUP_STR(cenc_decryption_key, src->cenc_decryption_key);
+    DUP_STR(cenc_decryption_keys, src->cenc_decryption_keys);
+    DUP_STR(cenc_pssh, src->cenc_pssh);
+    DUP_STR(cenc_kid, src->cenc_kid);
+#undef DUP_STR
+    if (load_part(c, rep, src) < 0)
+        goto fail;
+    return rep;
+fail:
+    free_representation(rep);
+    return NULL;
+}
+
+/* the segment of the SegmentTimeline of pls that holds media time t; the
+ * first one before it, the one after the last behind it */
+static int64_t timeline_seq_at(const struct representation *pls, int64_t t)
+{
+    int64_t start = 0, num = 0;
+
+    for (int i = 0; i < pls->n_timelines; i++) {
+        const struct timeline *tl = pls->timelines[i];
+        int64_t count;
+        if (tl->starttime > 0)
+            start = tl->starttime;
+        if (tl->duration <= 0)
+            continue;
+        if (t < start)
+            break;
+        if (tl->repeat < 0)
+            return pls->first_seq_no + num + (t - start) / tl->duration;
+        count = FFMIN(tl->repeat, INT_MAX) + 1;
+        if ((t - start) / tl->duration < count)
+            return pls->first_seq_no + num + (t - start) / tl->duration;
+        start += count * tl->duration;
+        num   += count;
+    }
+    return pls->first_seq_no + num;
+}
+
+/* the segment of the Period of pls at presentation time t (ms) */
+static int64_t part_seq_at(const struct representation *pls, int64_t t)
+{
+    int64_t rel = FFMAX(av_sat_sub64(t, pls->period_start), 0);
+    int64_t ts  = pls->fragment_timescale;
+
+    if (pls->n_fragments) {
+        if (pls->fragment_duration > 0 && ts > 0)
+            return FFMIN(av_rescale_rnd(rel, ts, pls->fragment_duration * 1000, AV_ROUND_DOWN),
+                         pls->n_fragments - 1);
+        return 0;
+    }
+    if (pls->n_timelines && ts > 0)
+        return timeline_seq_at(pls, av_sat_add64(pls->presentation_timeoffset,
+                                                 av_rescale(rel, ts, 1000)));
+    if (pls->fragment_duration > 0 && ts > 0)
+        return pls->first_seq_no + av_rescale_rnd(rel, ts, pls->fragment_duration * 1000, AV_ROUND_DOWN);
+    return pls->first_seq_no;
+}
+
+/* Live: the presentation time (ms) to start at, INT64_MIN for the oldest
+ * segment; startover starts at the beginning of the time shift buffer. */
+static int64_t live_target(DASHContext *c)
+{
+    int64_t now = av_gettime() / 1000 - c->availability_start_time * 1000;
+
+    if (c->is_startover)
+        return c->time_shift_buffer_depth > 0 ?
+               now - c->time_shift_buffer_depth * 1000 + 4000 : INT64_MIN;
+    return now - live_delay(c) * 1000;
+}
+
+/* The Period to start in: the first one of a static manifest; of a live
+ * one the last one that has begun by the start time. */
+static struct period *start_period(DASHContext *c)
+{
+    struct period *found = NULL;
+    int64_t target = c->is_live ? live_target(c) : INT64_MIN;
+
+    for (int i = 0; i < c->n_period_list; i++) {
+        struct period *p = c->period_list[i];
+        if (!p->n_videos && !p->n_audios && !p->n_subtitles)
+            continue;
+        if (!found || (c->is_live && p->start <= target))
+            found = p;
+    }
+    return found;
+}
+
+/* The first segment to read of a manifest with several Periods. In the
+ * newest Period of a live one as with a single Period, before it at the
+ * start time. */
+static int64_t multi_start_seq_no(AVFormatContext *s, struct representation *pls)
+{
+    DASHContext *c = s->priv_data;
+
+    if (!c->is_live)
+        return pls->n_fragments ? 0 : pls->first_seq_no;
+    if (!c->is_startover && !next_part_rep(c, pls))
+        return calc_cur_seg_no(s, pls);
+    return part_seq_at(pls, live_target(c));
+}
+
+/* Go on with the next Period: 1 if there is one, 0 if not. */
+static int switch_to_next_part(struct representation *pls)
+{
+    DASHContext *c = pls->parent->priv_data;
+    struct representation *src = next_part_rep(c, pls);
+    int ret;
+
+    if (!src)
+        return 0;
+    /* live: a Period that is announced before it begins is not there yet,
+     * and the last segments of the one before may still come */
+    if (c->is_live && av_gettime() / 1000 - c->availability_start_time * 1000 < src->period_start + 4000)
+        return 0;
+    ret = load_part(c, pls, src);
+    if (ret < 0)
+        return ret;
+    pls->cur_seq_no = pls->n_fragments ? 0 : pls->first_seq_no;
+    av_log(pls->parent, AV_LOG_VERBOSE, "stream_index %d: next period from %"PRId64" ms, segment %"PRId64"\n",
+           pls->stream_index, pls->period_start, pls->cur_seq_no);
+    return 1;
+}
+
+/* After a reload of a manifest with several Periods: each representation
+ * takes the segments of its Period from the new manifest. */
+static void update_parts(DASHContext *c, struct representation **reps, int n)
+{
+    for (int i = 0; i < n; i++) {
+        struct representation *rep = reps[i], *src;
+        struct period *p = period_at(c, rep->period_start);
+
+        if (!p || !(src = match_rep(p, rep)))
+            continue; /* its Period has left the manifest: it reads on to its end */
+        rep->period_duration = p->duration;
+        if (rep->n_timelines && src->n_timelines && rep->fragment_timescale > 0) {
+            src->cur_seq_no = refreshed_seq_no(c, rep, src);
+            if (src->cur_seq_no >= 0)
+                move_timelines(src, rep, c);
+        } else if (rep->n_fragments && src->n_fragments) {
+            move_segments(src, rep, c);
+        }
+    }
+}
+
 static int refresh_manifest(AVFormatContext *s)
 {
     int ret = 0, i;
@@ -2148,6 +2741,8 @@ static int refresh_manifest(AVFormatContext *s)
     char *base_url = c->base_url;
     int was_live = c->is_live;
     int64_t minimum_update_period = c->minimum_update_period;
+    int n_period_list = c->n_period_list;
+    struct period **period_list = c->period_list;
 
     uint64_t cur_time = get_current_time_in_sec();
 //    uint64_t publish_time = c->publish_time > 0 ? c->publish_time : c->playlist_load_time;
@@ -2171,9 +2766,29 @@ static int refresh_manifest(AVFormatContext *s)
     c->audioRepIdx = 0;
     c->videoRepIdx = 0;
     c->minimum_update_period = -1;
+    c->period_list = NULL;
+    c->n_period_list = 0;
     ret = parse_manifest(s, s->url, NULL);
     if (ret)
         goto finish;
+
+    if (c->multi_period) {
+        /* several Periods (now or before): the new manifest is in
+         * c->period_list, the representations that are read stay */
+        update_parts(c, videos, n_videos);
+        update_parts(c, audios, n_audios);
+        update_parts(c, subtitles, n_subtitles);
+        if (was_live && !c->is_live) {
+            /* ended: the last segment of each Period is known now */
+            struct representation **lists[] = { videos, audios, subtitles };
+            int counts[] = { n_videos, n_audios, n_subtitles };
+            for (int l = 0; l < 3; l++)
+                for (i = 0; i < counts[l]; i++)
+                    lists[l][i]->last_seq_no = calc_max_seg_no(lists[l][i], c);
+        }
+        free_period_list(&period_list, &n_period_list);
+        goto finish;
+    }
 
     if (c->n_videos != n_videos) {
         av_log(c, AV_LOG_ERROR,
@@ -2207,6 +2822,8 @@ static int refresh_manifest(AVFormatContext *s)
         if (cur_video->fragments) {
             move_segments(ccur_video, cur_video, c);
         }
+        if (!cur_video->timelines && !cur_video->fragments)
+            move_period(ccur_video, cur_video, c);
     }
     for (i = 0; i < n_audios; i++) {
         struct representation *cur_audio = audios[i];
@@ -2221,6 +2838,8 @@ static int refresh_manifest(AVFormatContext *s)
         if (cur_audio->fragments) {
             move_segments(ccur_audio, cur_audio, c);
         }
+        if (!cur_audio->timelines && !cur_audio->fragments)
+            move_period(ccur_audio, cur_audio, c);
     }
 
     for (i = 0; i < n_subtitles; i++) {
@@ -2236,6 +2855,8 @@ static int refresh_manifest(AVFormatContext *s)
         if (cur_subtitle->fragments) {
             move_segments(ccur_subtitle, cur_subtitle, c);
         }
+        if (!cur_subtitle->timelines && !cur_subtitle->fragments)
+            move_period(ccur_subtitle, cur_subtitle, c);
     }
 
     if (was_live && !c->is_live) {
@@ -2253,8 +2874,12 @@ static int refresh_manifest(AVFormatContext *s)
     }
 
 finish:
-    if (ret)
+    if (ret) {
         c->is_live = was_live;
+        free_period_list(&c->period_list, &c->n_period_list);
+        c->period_list = period_list;
+        c->n_period_list = n_period_list;
+    }
     // restore context
     if (c->base_url)
         av_free(base_url);
@@ -2306,6 +2931,9 @@ try_again:
             seg->url_offset = seg_ptr->url_offset;
             seg->seekable = seg_ptr->seekable;
             return seg;
+        } else if (c->multi_period && switch_to_next_part(pls) > 0) {
+            /* the SegmentList of this Period has ended, the next Period is there */
+            continue;
         } else if (c->is_live) {
             if (reload_count >= c->max_reload) {
                 av_log(pls->parent, AV_LOG_ERROR,
@@ -2327,8 +2955,18 @@ try_again:
             break;
         }
     }
+    if (!c->is_live && c->multi_period && !pls->n_fragments &&
+        pls->cur_seq_no > pls->last_seq_no) {
+        /* the last segment of this Period has been read */
+        int ret = switch_to_next_part(pls);
+        if (ret < 0)
+            return NULL;
+        if (ret > 0)
+            goto try_again;
+    }
     if (c->is_live) {
-        if (pls->timelines || pls->fragments) {
+        /* several Periods: also a SegmentTemplate with a duration, to follow a new Period */
+        if (pls->timelines || pls->fragments || c->n_periods > 1 || c->multi_period) {
             refresh_manifest(pls->parent);
             if(c->is_startover)
             {
@@ -2343,9 +2981,19 @@ try_again:
             av_log(pls->parent, AV_LOG_VERBOSE, "old fragment: cur[%"PRId64"] min[%"PRId64"] max[%"PRId64"]\n", (int64_t)pls->cur_seq_no, min_seq_no, max_seq_no);
             /* fell out of the time shift buffer, start again from the current edge */
             c->live_start_time = AV_NOPTS_VALUE;
-            pls->cur_seq_no = calc_cur_seg_no(pls->parent, pls);
+            pls->cur_seq_no = c->multi_period ? multi_start_seq_no(pls->parent, pls) :
+                                                calc_cur_seg_no(pls->parent, pls);
         } else if (pls->cur_seq_no > max_seq_no) {
             av_log(pls->parent, AV_LOG_VERBOSE, "new fragment: cur[%"PRId64"] min[%"PRId64"] max[%"PRId64"]\n", (int64_t)pls->cur_seq_no, min_seq_no, max_seq_no);
+
+            /* this Period has ended and the next one is in the manifest */
+            if (c->multi_period) {
+                int ret = switch_to_next_part(pls);
+                if (ret < 0)
+                    return NULL;
+                if (ret > 0)
+                    goto try_again;
+            }
 
             /* we are reading data too fast - wait and try again later, because we will get HTTP 404 ...*/
             if (++wait_count > c->max_reload) {
@@ -2740,7 +3388,7 @@ restart:
     if (!ret)
         ret = AVERROR_EOF;
 
-    if (c->is_live || v->cur_seq_no < v->last_seq_no) {
+    if (c->is_live || v->cur_seq_no < v->last_seq_no || next_part_rep(c, v)) {
         if (!v->is_restart_needed)
             v->cur_seq_no++;
         v->is_restart_needed = 1;
@@ -2900,7 +3548,8 @@ static int open_demux_for_component(AVFormatContext *s, struct representation *p
     int i;
 
     pls->parent = s;
-    pls->cur_seq_no = calc_cur_seg_no(s, pls);
+    pls->cur_seq_no = ((DASHContext *)s->priv_data)->multi_period ?
+                      multi_start_seq_no(s, pls) : calc_cur_seg_no(s, pls);
 
     if (!pls->last_seq_no)
         pls->last_seq_no = calc_max_seg_no(pls, s->priv_data);
@@ -3054,6 +3703,46 @@ static int dash_read_header(AVFormatContext *s)
 
     if ((ret = parse_manifest(s, s->url, s->pb)) < 0)
         return ret;
+
+    if (c->multi_period) {
+        /* the representations to read: those of the Period to start in */
+        struct period *p = start_period(c);
+        struct { struct representation ***reps; int *n; struct representation **src; int n_src; } lists[] = {
+            { &c->videos,    &c->n_videos,    p ? p->videos    : NULL, p ? p->n_videos    : 0 },
+            { &c->audios,    &c->n_audios,    p ? p->audios    : NULL, p ? p->n_audios    : 0 },
+            { &c->subtitles, &c->n_subtitles, p ? p->subtitles : NULL, p ? p->n_subtitles : 0 },
+        };
+        if (!p) {
+            av_log(s, AV_LOG_ERROR, "No period with representations\n");
+            return AVERROR_INVALIDDATA;
+        }
+        av_log(s, AV_LOG_VERBOSE, "%d periods, starting in the one from %"PRId64" ms\n",
+               c->n_period_list, p->start);
+        for (i = 0; i < 3; i++) {
+            for (j = 0; j < lists[i].n_src; j++) {
+                rep = clone_rep(c, lists[i].src[j]);
+                if (!rep)
+                    return AVERROR(ENOMEM);
+                ret = av_dynarray_add_nofree(lists[i].reps, lists[i].n, rep);
+                if (ret < 0) {
+                    free_representation(rep);
+                    return ret;
+                }
+            }
+        }
+    }
+    for (i = 0; i < c->n_videos + c->n_audios + c->n_subtitles; i++) {
+        rep = i < c->n_videos ? c->videos[i] :
+              i < c->n_videos + c->n_audios ? c->audios[i - c->n_videos] :
+              c->subtitles[i - c->n_videos - c->n_audios];
+        /* the timestamps of the Period read first stay as they are */
+        rep->part_offset = rep_part_offset(rep);
+        rep->ts_base = rep->part_offset;
+        rep->last_end = AV_NOPTS_VALUE;
+        if ((rep->id && !rep->match_id && !(rep->match_id = av_strdup(rep->id))) ||
+            (rep->lang && !rep->match_lang && !(rep->match_lang = av_strdup(rep->lang))))
+            return AVERROR(ENOMEM);
+    }
 
     /* If this isn't a live stream, fill the total duration of the
      * stream. */
@@ -3261,8 +3950,9 @@ static void recheck_discard_flags(AVFormatContext *s, struct representation **p,
                 position = av_rescale(c->cur_timestamp, 1000, 90000);
             }
             if (by_time && pls->n_fragments != 1) {
-                if (pls->n_timelines) {
-                    /* the segment of the SegmentTimeline, as for a seek */
+                if (pls->n_timelines || c->multi_period) {
+                    /* the segment of the SegmentTimeline (or of the
+                     * Period), as for a seek */
                     dash_seek(s, pls, position, 0, 1);
                 } else {
                     /* Segments of a fixed duration are counted from the
@@ -3298,7 +3988,10 @@ static void recheck_discard_flags(AVFormatContext *s, struct representation **p,
                 /* single file: it was opened at its start, seek to the
                  * playing position (its packets are not shifted) */
                 ret = AVERROR(EINVAL);
-                if (position <= INT64_MAX / 1000 && position >= INT64_MIN / 1000) {
+                if (c->multi_period) {
+                    /* the Period of the position, then the position in its file */
+                    ret = dash_seek(s, pls, position, AVSEEK_FLAG_BACKWARD, 0);
+                } else if (position <= INT64_MAX / 1000 && position >= INT64_MIN / 1000) {
                     ff_read_frame_flush(pls->ctx);
                     ret = av_seek_frame(pls->ctx, -1, position * 1000, AVSEEK_FLAG_BACKWARD);
                 }
@@ -3324,9 +4017,8 @@ static void recheck_discard_flags(AVFormatContext *s, struct representation **p,
 /* Does pkt (shifted already) lie before the position a representation was
  * switched in at? Ends with the first packet that does not, that has no
  * pts, or that shows that the representation was not placed there. */
-static int switch_in_drop(struct representation *pls, const AVPacket *pkt)
+static int switch_in_drop(struct representation *pls, const AVPacket *pkt, AVRational tb)
 {
-    AVRational tb = pls->ctx->streams[0]->time_base;
     int64_t ts;
 
     if (!pls->drop_pending)
@@ -3337,6 +4029,71 @@ static int switch_in_drop(struct representation *pls, const AVPacket *pkt)
             return 1;
     }
     pls->drop_pending = 0;
+    return 0;
+}
+
+/* Allowed distance of the first packet of a Period from that Period before
+ * its timestamps are taken as they come (AV_TIME_BASE) */
+#define PART_CHECK_SLACK (60 * AV_TIME_BASE)
+
+/*
+ * A packet of a manifest with several Periods: into the time base of its
+ * stream, shifted from the media time of its Period to the presentation
+ * time (relative to the Period read first). The first packet of a Period
+ * shows whether its media time matches presentationTimeOffset; if not, the
+ * Period is joined to the end of the last packet. Audio packets outside
+ * their Period are dropped (1): the segments at the ends of a Period may
+ * reach into the next one, the frames do not end on the Period boundary.
+ */
+static int multi_period_packet(AVFormatContext *s, struct representation *pls, AVPacket *pkt)
+{
+    DASHContext *c = s->priv_data;
+    AVRational itb, tb;
+    int64_t pts, start, end;
+
+    if (pkt->stream_index >= pls->nb_assoc_stream || pkt->stream_index >= pls->ctx->nb_streams)
+        return 1; /* a stream this representation did not have in its first Period */
+    itb = pls->ctx->streams[pkt->stream_index]->time_base;
+    tb  = s->streams[pls->stream_index + pkt->stream_index]->time_base;
+    if (av_cmp_q(itb, tb))
+        av_packet_rescale_ts(pkt, itb, tb);
+    if (pkt->pts == AV_NOPTS_VALUE && pkt->dts == AV_NOPTS_VALUE)
+        return 0;
+    pts = av_rescale_q(pkt->pts != AV_NOPTS_VALUE ? pkt->pts : pkt->dts, tb, AV_TIME_BASE_Q);
+
+    start = av_sat_sub64(pls->period_start * 1000, pls->ts_base);
+    end = pls->period_duration >= 0 ?
+          av_sat_sub64((pls->period_start + pls->period_duration) * 1000, pls->ts_base) : INT64_MAX;
+    if (!pls->part_checked) {
+        int64_t shifted, upper = end;
+
+        pls->part_checked = 1;
+        pls->part_trusted = 1;
+        pls->part_shift   = pls->part_offset - pls->ts_base;
+        shifted = av_sat_add64(pts, pls->part_shift);
+        if (upper == INT64_MAX && c->is_live)
+            upper = (av_gettime() / 1000 - c->availability_start_time * 1000) * 1000 - pls->ts_base;
+        if (shifted < start - PART_CHECK_SLACK || (upper != INT64_MAX && shifted > upper + PART_CHECK_SLACK)) {
+            pls->part_trusted = 0;
+            pls->part_shift = pls->last_end != AV_NOPTS_VALUE ? pls->last_end - pts : 0;
+            av_log(s, AV_LOG_WARNING, "stream_index %d: the media time of the period from %"PRId64" ms "
+                   "does not match its presentationTimeOffset, the period follows the last packet\n",
+                   pls->stream_index, pls->period_start);
+        }
+    }
+    if (pls->part_shift) {
+        int64_t off = av_rescale_q(pls->part_shift, AV_TIME_BASE_Q, tb);
+        if (pkt->pts != AV_NOPTS_VALUE)
+            pkt->pts += off;
+        if (pkt->dts != AV_NOPTS_VALUE)
+            pkt->dts += off;
+        pts = av_sat_add64(pts, pls->part_shift);
+    }
+    if (pls->part_trusted && pls->type == AVMEDIA_TYPE_AUDIO &&
+        (av_sat_add64(pts, av_rescale_q(FFMAX(pkt->duration, 0), tb, AV_TIME_BASE_Q)) <= start ||
+         pts >= end))
+        return 1;
+    pls->last_end = av_sat_add64(pts, av_rescale_q(FFMAX(pkt->duration, 0), tb, AV_TIME_BASE_Q));
     return 0;
 }
 
@@ -3387,6 +4144,17 @@ static int dash_read_packet(AVFormatContext *s, AVPacket *pkt)
     while (!ff_check_interrupt(c->interrupt_callback) && !ret) {
         ret = av_read_frame(cur->ctx, pkt);
         if (ret >= 0) {
+            AVRational tb = cur->ctx->streams[0]->time_base;
+
+            if (c->multi_period) {
+                if (multi_period_packet(s, cur, pkt)) {
+                    av_packet_unref(pkt);
+                    if (ff_check_interrupt(c->interrupt_callback))
+                        return AVERROR_EXIT;
+                    continue;
+                }
+                tb = s->streams[cur->stream_index + pkt->stream_index]->time_base;
+            }
             if(cur->n_fragments != 1)
             {
                 /* in multifragments mode - ensure, that PTS always starts from 0.
@@ -3395,7 +4163,6 @@ static int dash_read_packet(AVFormatContext *s, AVPacket *pkt)
                  * audio and video is kept instead of being cut away. */
                 if (cur->first_pts == INT64_MIN && pkt->pts != AV_NOPTS_VALUE)
                 {
-                    AVRational tb = cur->ctx->streams[0]->time_base;
                     if (c->first_pts_time == AV_NOPTS_VALUE)
                         c->first_pts_time = av_rescale_q(pkt->pts, tb, AV_TIME_BASE_Q);
                     cur->first_pts = av_rescale_q(c->first_pts_time, AV_TIME_BASE_Q, tb);
@@ -3411,7 +4178,7 @@ static int dash_read_packet(AVFormatContext *s, AVPacket *pkt)
                 }
             }
 
-            if (switch_in_drop(cur, pkt)) {
+            if (switch_in_drop(cur, pkt, tb)) {
                 av_packet_unref(pkt);
                 if (ff_check_interrupt(c->interrupt_callback))
                     return AVERROR_EXIT;
@@ -3419,7 +4186,7 @@ static int dash_read_packet(AVFormatContext *s, AVPacket *pkt)
             }
 
             /* If we got a packet, return it */
-            cur->cur_timestamp = av_rescale(pkt->pts, (int64_t)cur->ctx->streams[0]->time_base.num * 90000, cur->ctx->streams[0]->time_base.den);
+            cur->cur_timestamp = av_rescale(pkt->pts, (int64_t)tb.num * 90000, tb.den);
             if (pkt->pts != AV_NOPTS_VALUE && cur->type != AVMEDIA_TYPE_SUBTITLE)
                 c->cur_timestamp = cur->cur_timestamp;
             pkt->stream_index += cur->stream_index;
@@ -3449,6 +4216,16 @@ static int dash_read_packet(AVFormatContext *s, AVPacket *pkt)
                        cur->cur_seq_no, cur->stream_index);
                 return FFERROR_REDO;
             }
+        } else if (ret == AVERROR_EOF && !c->is_live && cur->n_fragments == 1 &&
+                   next_part_rep(c, cur)) {
+            /* a Period that is a single file has ended: the next Period */
+            ret = switch_to_next_part(cur);
+            if (ret > 0) {
+                cur->cur_seg_offset = 0;
+                cur->init_sec_buf_read_offset = 0;
+                ff_format_io_close(cur->parent, &cur->input);
+                ret = reopen_demux_for_component(s, cur);
+            }
         } else if (ret == AVERROR_EOF) {
             close_demux_for_component(cur);
             ff_format_io_close(cur->parent, &cur->input);
@@ -3470,11 +4247,96 @@ static int dash_close(AVFormatContext *s)
     free_audio_list(c);
     free_video_list(c);
     free_subtitle_list(c);
+    free_period_list(&c->period_list, &c->n_period_list);
     av_dict_free(&c->avio_opts);
     ff_format_io_close(s, &c->mpd_pb);
     forget_redirect(c);
     av_freep(&c->base_url);
     return 0;
+}
+
+/* Live: the newest presentation time (ms) a seek in the Period of pls may
+ * go to, as for a single Period two minBufferTime before the end of the
+ * SegmentTimeline; segments of a fixed duration by the clock */
+static int64_t part_live_end(DASHContext *c, struct representation *pls)
+{
+    int64_t end;
+
+    if (pls->n_timelines && pls->fragment_timescale > 0)
+        end = pls->period_start +
+              av_rescale(get_segment_start_time_based_on_timeline(pls, 0xFFFFFFFF) -
+                         pls->presentation_timeoffset, 1000, pls->fragment_timescale);
+    else if (pls->fragment_duration > 0 && pls->fragment_timescale > 0)
+        end = av_gettime() / 1000 - c->availability_start_time * 1000 -
+              duration_live_delay(c, pls) * 1000;
+    else
+        return INT64_MAX;
+    return av_sat_sub64(end, c->min_buffer_time > INT64_MAX / 2000 ? INT64_MAX :
+                             (int64_t)c->min_buffer_time * 2000);
+}
+
+/* Seek in a manifest with several Periods: the Period of the position,
+ * then the segment in it. seek_pos_msec is on the timeline of the returned
+ * packets. */
+static int dash_seek_multi_period(AVFormatContext *s, struct representation *pls,
+                                  int64_t seek_pos_msec, int flags, int dry_run)
+{
+    DASHContext *c = s->priv_data;
+    struct representation *src = NULL;
+    int64_t t, shift = pls->ts_base;
+    int changed = 0, ret;
+
+    /* presentation time in ms: the packets were shifted by ts_base and,
+     * read in segments, by first_pts_time */
+    if (pls->n_fragments != 1 && c->first_pts_time != AV_NOPTS_VALUE)
+        shift = av_sat_add64(shift, c->first_pts_time);
+    t = av_sat_add64(seek_pos_msec, shift / 1000);
+
+    for (int i = 0; i < c->n_period_list; i++) {
+        struct period *p = c->period_list[i];
+        struct representation *r = match_rep(p, pls);
+        if (r && (!src || p->start <= t))
+            src = r;
+    }
+    if (src && src->period_start != pls->period_start) {
+        ret = load_part(c, pls, src);
+        if (ret < 0)
+            return ret;
+        changed = 1;
+    }
+    if (c->is_live && !next_part_rep(c, pls))
+        t = FFMIN(t, part_live_end(c, pls));
+    t = FFMAX(t, pls->period_start);
+    pls->last_end = AV_NOPTS_VALUE;
+    pls->part_checked = 0;
+    pls->cur_timestamp = 0;
+    pls->cur_seg_offset = 0;
+    pls->init_sec_buf_read_offset = 0;
+    av_log(pls->parent, AV_LOG_VERBOSE, "seek to %"PRId64" ms in the period from %"PRId64" ms\n",
+           t, pls->period_start);
+
+    if (pls->n_fragments == 1) {
+        /* a Period that is a single file: seek in its demuxer */
+        pls->cur_seq_no = 0;
+        if (dry_run)
+            return 0;
+        if (changed || !pls->ctx) {
+            ff_format_io_close(pls->parent, &pls->input);
+            ret = reopen_demux_for_component(s, pls);
+            if (ret < 0)
+                return ret;
+        }
+        ff_read_frame_flush(pls->ctx);
+        return av_seek_frame(pls->ctx, -1, (t - pls->period_start) * 1000, flags);
+    }
+
+    ff_format_io_close(pls->parent, &pls->input);
+    pls->cur_seq_no = part_seq_at(pls, t);
+    if (!c->is_live && !pls->n_fragments)
+        pls->cur_seq_no = FFMIN(pls->cur_seq_no, FFMAX(pls->last_seq_no, pls->first_seq_no));
+    else if (c->is_live && !pls->n_fragments && !pls->n_timelines)
+        pls->cur_seq_no = FFMAX(pls->cur_seq_no, calc_min_seg_no(s, pls)); /* not before the time shift buffer */
+    return dry_run ? 0 : reopen_demux_for_component(s, pls);
 }
 
 static int dash_seek(AVFormatContext *s, struct representation *pls, int64_t seek_pos_msec, int flags, int dry_run)
@@ -3488,6 +4350,9 @@ static int dash_seek(AVFormatContext *s, struct representation *pls, int64_t see
     pls->drop_pending = 0;
     av_log(pls->parent, AV_LOG_VERBOSE, "DASH seek pos[%"PRId64"ms] %s\n",
            seek_pos_msec, dry_run ? " (dry)" : "");
+
+    if (c->multi_period)
+        return dash_seek_multi_period(s, pls, seek_pos_msec, flags, dry_run);
 
     // single fragment mode
     if (pls->n_fragments == 1) {
