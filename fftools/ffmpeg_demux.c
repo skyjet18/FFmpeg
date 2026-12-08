@@ -2168,7 +2168,7 @@ int ifile_open(const OptionsContext *o, const char *filename, Scheduler *sch)
     if( strncmp(filename, "http://127.0.0.1", 16) == 0 )
     {
         /* when using with ArchivCZSK, then indicate DRM support */
-        av_dict_set(&o->g->format_opts, "headers", "X-DRM-Api-Level: 2\r\n", AV_DICT_APPEND);
+        av_dict_set(&o->g->format_opts, "headers", "X-DRM-Api-Level: 3\r\n", AV_DICT_APPEND);
     }
 
     /* open the input file with generic avformat function */
