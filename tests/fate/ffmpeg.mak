@@ -344,6 +344,202 @@ $(FATE_SPEC_CODEC-yes): tests/data/spec-codec.nut
 FATE_FFMPEG_FFPROBE += $(FATE_SPEC_CODEC-yes)
 fate-ffmpeg-spec-codec-all: $(FATE_SPEC_CODEC-yes)
 
+tests/data/spec-resolution.nut: TAG = GEN
+tests/data/spec-resolution.nut: ffmpeg$(PROGSSUF)$(EXESUF) | tests/data
+	$(M)$(TARGET_EXEC) $(TARGET_PATH)/$< -nostdin -loglevel error \
+  -f lavfi -i "testsrc2=s=160x64:r=1:d=1[out0];testsrc2=s=64x96:r=1:d=1[out1];testsrc2=s=128x96:r=1:d=1[out2];sine=d=1[out3]" \
+  -map 0:v -map 0:a -c:v rawvideo -c:v:1 mpeg4 -c:a copy -threads 1 -bitexact \
+    -y $(TARGET_PATH)/$@
+
+SPEC_RES_FILE   = $(TARGET_PATH)/tests/data/spec-resolution.nut
+SPEC_RES_FFMPEG = $(FFMPEG) -nostdin -hide_banner -loglevel error -i $(SPEC_RES_FILE)
+SPEC_RES_PROBE  = ffprobe$(PROGSSUF)$(EXESUF) -v error -show_entries stream=width,height -of compact=p=0:nk=1
+SPEC_RES_DEPS   = LAVFI_INDEV TESTSRC2_FILTER SINE_FILTER WRAPPED_AVFRAME_DECODER RAWVIDEO_ENCODER \
+                  MPEG4_ENCODER MPEG4_DECODER NUT_MUXER NUT_DEMUXER FILE_PROTOCOL
+
+fate-ffmpeg-map-best-resolution: CMD = run_with_temp \
+  "$(SPEC_RES_FFMPEG) -map 0:v:best_resolution -c copy -f nut -y" "$(SPEC_RES_PROBE)" nut
+fate-ffmpeg-map-best-resolution-codec: CMD = run_with_temp \
+  "$(SPEC_RES_FFMPEG) -map 0:v:rawvideo:best_resolution -c copy -f nut -y" "$(SPEC_RES_PROBE)" nut
+fate-ffmpeg-map-best-resolution-negative: CMD = run_with_temp \
+  "$(SPEC_RES_FFMPEG) -map 0:v -map -0:v:best_resolution -c copy -f nut -y" "$(SPEC_RES_PROBE)" nut
+fate-ffmpeg-map-best-resolution-optional: CMD = run_with_temp \
+  "$(SPEC_RES_FFMPEG) -map 0:v:h264:best_resolution? -map 0:v:0 -c copy -f nut -y" "$(SPEC_RES_PROBE)" nut
+fate-ffmpeg-map-best-resolution-index: CMD = run_with_temp \
+  "$(SPEC_RES_FFMPEG) -map 0:v:2 -c copy -f nut -y" "$(SPEC_RES_PROBE)" nut
+fate-ffmpeg-map-best-resolution-audio: CMD = run_with_temp \
+  "$(SPEC_RES_FFMPEG) -map 0:v:best_resolution -map 0:a -c copy -f nut -y" \
+  "ffprobe$(PROGSSUF)$(EXESUF) -v error -show_entries stream=codec_type,width,height -of compact=p=0:nk=1" nut
+fate-ffmpeg-map-best-resolution-view: CMD = run_with_temp \
+  "$(SPEC_RES_FFMPEG) -map 0:v:best_resolution:vidx:0 -c:v rawvideo -threads 1 -f nut -y" "$(SPEC_RES_PROBE)" nut
+fate-ffmpeg-map-best-resolution-view: REF = $(SRC_PATH)/tests/ref/fate/ffmpeg-map-best-resolution
+fate-ffmpeg-map-best-resolution-invalid: CMD = ffmpeg -i $(SPEC_RES_FILE) -map 0:a:best_resolution -f null -; test $$? -ne 0
+fate-ffmpeg-map-best-resolution-invalid: CMP = null
+fate-ffmpeg-map-best-resolution-invalid-index: CMD = ffmpeg -i $(SPEC_RES_FILE) -map 0:v:0:best_resolution -f null -; test $$? -ne 0
+fate-ffmpeg-map-best-resolution-invalid-index: CMP = null
+fate-ffmpeg-map-best-resolution-invalid-suffix: CMD = ffmpeg -i $(SPEC_RES_FILE) -map 0:v:best_resolution_extra -f null -; test $$? -ne 0
+fate-ffmpeg-map-best-resolution-invalid-suffix: CMP = null
+fate-ffmpeg-map-best-resolution-missing: CMD = ffmpeg -i $(SPEC_RES_FILE) -map 0:v:h264:best_resolution -f null -; test $$? -ne 0
+fate-ffmpeg-map-best-resolution-missing: CMP = null
+
+FATE_SPEC_RES-$(call ALLYES, $(SPEC_RES_DEPS)) += fate-ffmpeg-map-best-resolution \
+  fate-ffmpeg-map-best-resolution-codec fate-ffmpeg-map-best-resolution-negative \
+  fate-ffmpeg-map-best-resolution-optional fate-ffmpeg-map-best-resolution-index \
+  fate-ffmpeg-map-best-resolution-audio fate-ffmpeg-map-best-resolution-view
+FATE_SPEC_RES-$(call ALLYES, $(SPEC_RES_DEPS) NULL_MUXER) += \
+  fate-ffmpeg-map-best-resolution-invalid fate-ffmpeg-map-best-resolution-invalid-index \
+  fate-ffmpeg-map-best-resolution-invalid-suffix fate-ffmpeg-map-best-resolution-missing
+$(FATE_SPEC_RES-yes): tests/data/spec-resolution.nut
+FATE_FFMPEG_FFPROBE += $(FATE_SPEC_RES-yes)
+fate-ffmpeg-map-best-resolution-all: $(FATE_SPEC_RES-yes)
+
+tests/data/spec-resolution-adaptive/stream.mpd: TAG = GEN
+tests/data/spec-resolution-adaptive/stream.mpd: ffmpeg$(PROGSSUF)$(EXESUF) | tests/data
+	$(Q)mkdir -p $(TARGET_PATH)/tests/data/spec-resolution-adaptive
+	$(M)$(TARGET_EXEC) $(TARGET_PATH)/$< -nostdin -loglevel error \
+    -f lavfi -i "testsrc2=s=160x64:r=1:d=2[out0];testsrc2=s=64x96:r=1:d=2[out1]" \
+    -map 0:v -c:v mpeg4 -threads 1 -g 1 -bf 0 -b:v:0 800k -b:v:1 100k -f dash -seg_duration 1 \
+    -hls_playlist 1 -hls_master_name master.m3u8 -y $(TARGET_PATH)/$@
+
+SPEC_RES_ADAPTIVE = $(TARGET_PATH)/tests/data/spec-resolution-adaptive
+SPEC_RES_ADAPTIVE_DEPS = LAVFI_INDEV TESTSRC2_FILTER WRAPPED_AVFRAME_DECODER \
+  MPEG4_ENCODER MPEG4_DECODER MPEG4VIDEO_PARSER DASH_MUXER MP4_MUXER MOV_DEMUXER \
+  NUT_MUXER NUT_DEMUXER FILE_PROTOCOL
+
+fate-ffmpeg-map-best-resolution-dash: CMD = run_with_temp \
+  "$(FFMPEG) -nostdin -loglevel error -i $(SPEC_RES_ADAPTIVE)/stream.mpd -map 0:v:best_resolution -c copy -f nut -y" \
+  "$(SPEC_RES_PROBE)" nut
+fate-ffmpeg-map-best-resolution-hls: CMD = run_with_temp \
+  "$(FFMPEG) -nostdin -loglevel error -i $(SPEC_RES_ADAPTIVE)/master.m3u8 -map 0:v:best_resolution -c copy -f nut -y" \
+  "$(SPEC_RES_PROBE)" nut
+fate-ffmpeg-map-best-resolution-hls-program: CMD = run_with_temp \
+  "$(FFMPEG) -nostdin -loglevel error -i $(SPEC_RES_ADAPTIVE)/master.m3u8 -map 0:p:0:v:best_resolution -c copy -f nut -y" \
+  "$(SPEC_RES_PROBE)" nut
+fate-ffmpeg-map-best-resolution-dash fate-ffmpeg-map-best-resolution-hls: REF = $(SRC_PATH)/tests/ref/fate/ffmpeg-map-best-resolution
+fate-ffmpeg-map-best-resolution-hls-program: REF = $(SRC_PATH)/tests/ref/fate/ffmpeg-map-best-resolution-optional
+
+FATE_SPEC_RES_ADAPTIVE-$(call ALLYES, $(SPEC_RES_ADAPTIVE_DEPS) DASH_DEMUXER) += fate-ffmpeg-map-best-resolution-dash
+FATE_SPEC_RES_ADAPTIVE-$(call ALLYES, $(SPEC_RES_ADAPTIVE_DEPS) HLS_DEMUXER)  += fate-ffmpeg-map-best-resolution-hls fate-ffmpeg-map-best-resolution-hls-program
+$(FATE_SPEC_RES_ADAPTIVE-yes): tests/data/spec-resolution-adaptive/stream.mpd
+FATE_FFMPEG_FFPROBE += $(FATE_SPEC_RES_ADAPTIVE-yes)
+fate-ffmpeg-map-best-resolution-all: $(FATE_SPEC_RES_ADAPTIVE-yes)
+
+tests/data/spec-bandwidth.nut: TAG = GEN
+tests/data/spec-bandwidth.nut: tests/data/spec-resolution.nut ffmpeg$(PROGSSUF)$(EXESUF)
+	$(M)$(TARGET_EXEC) $(TARGET_PATH)/ffmpeg$(PROGSSUF)$(EXESUF) -nostdin -loglevel error \
+    -i $(TARGET_PATH)/$< -map 0 -c copy \
+    -metadata:s:v:0 variant_bitrate=300000 -metadata:s:v:1 variant_bitrate=500000 \
+    -metadata:s:v:2 variant_bitrate=500000 -y $(TARGET_PATH)/$@
+
+tests/data/spec-bandwidth.mp4: TAG = GEN
+tests/data/spec-bandwidth.mp4: ffmpeg$(PROGSSUF)$(EXESUF) | tests/data
+	$(M)$(TARGET_EXEC) $(TARGET_PATH)/$< -nostdin -loglevel error \
+    -f lavfi -i "testsrc2=s=160x64:r=1:d=2[out0];testsrc2=s=64x96:r=1:d=2[out1]" \
+    -map 0:v -c:v mpeg4 -threads 1 -g 1 -bf 0 -y $(TARGET_PATH)/$@
+
+tests/data/spec-bandwidth-unknown.nut: TAG = GEN
+tests/data/spec-bandwidth-unknown.nut: tests/data/spec-resolution.nut ffmpeg$(PROGSSUF)$(EXESUF)
+	$(M)$(TARGET_EXEC) $(TARGET_PATH)/ffmpeg$(PROGSSUF)$(EXESUF) -nostdin -loglevel error \
+  -i $(TARGET_PATH)/$< -map 0 -c copy \
+  -metadata:s:v:0 variant_bitrate=invalid -metadata:s:v:1 variant_bitrate=0 \
+  -metadata:s:v:2 variant_bitrate=9223372036854775808 -y $(TARGET_PATH)/$@
+
+tests/data/spec-bandwidth-adaptive/stream.mpd: TAG = GEN
+tests/data/spec-bandwidth-adaptive/stream.mpd: ffmpeg$(PROGSSUF)$(EXESUF) | tests/data
+	$(Q)mkdir -p $(TARGET_PATH)/tests/data/spec-bandwidth-adaptive
+	$(M)$(TARGET_EXEC) $(TARGET_PATH)/$< -nostdin -loglevel error \
+  -f lavfi -i "testsrc2=s=160x64:r=1:d=2[out0];testsrc2=s=64x96:r=1:d=2[out1]" \
+  -map 0:v -c:v mpeg4 -threads 1 -g 1 -bf 0 -b:v:0 100k -b:v:1 800k -f dash -seg_duration 1 \
+  -hls_playlist 1 -hls_master_name master.m3u8 -y $(TARGET_PATH)/$@
+
+SPEC_BW_FILE   = $(TARGET_PATH)/tests/data/spec-bandwidth.nut
+SPEC_BW_FFMPEG = $(FFMPEG) -nostdin -hide_banner -loglevel error -i $(SPEC_BW_FILE)
+
+fate-ffmpeg-map-best-bandwidth: CMD = run_with_temp \
+  "$(SPEC_BW_FFMPEG) -map 0:v:best_bandwidth -c copy -f nut -y" "$(SPEC_RES_PROBE)" nut
+fate-ffmpeg-map-best-bandwidth: REF = $(SRC_PATH)/tests/ref/fate/ffmpeg-map-best-resolution
+fate-ffmpeg-map-best-bandwidth-codec: CMD = run_with_temp \
+  "$(SPEC_BW_FFMPEG) -map 0:v:rawvideo:best_bandwidth -c copy -f nut -y" "$(SPEC_RES_PROBE)" nut
+fate-ffmpeg-map-best-bandwidth-codec: REF = $(SRC_PATH)/tests/ref/fate/ffmpeg-map-best-resolution-codec
+fate-ffmpeg-map-best-bandwidth-negative: CMD = run_with_temp \
+  "$(SPEC_BW_FFMPEG) -map 0:v -map -0:v:best_bandwidth -c copy -f nut -y" "$(SPEC_RES_PROBE)" nut
+fate-ffmpeg-map-best-bandwidth-negative: REF = $(SRC_PATH)/tests/ref/fate/ffmpeg-map-best-resolution-negative
+fate-ffmpeg-map-best-bandwidth-optional: CMD = run_with_temp \
+  "$(SPEC_BW_FFMPEG) -map 0:v:h264:best_bandwidth? -map 0:v:0 -c copy -f nut -y" "$(SPEC_RES_PROBE)" nut
+fate-ffmpeg-map-best-bandwidth-optional: REF = $(SRC_PATH)/tests/ref/fate/ffmpeg-map-best-resolution-optional
+fate-ffmpeg-map-best-bandwidth-view: CMD = run_with_temp \
+  "$(SPEC_BW_FFMPEG) -map 0:v:best_bandwidth:vidx:0 -c:v rawvideo -threads 1 -f nut -y" "$(SPEC_RES_PROBE)" nut
+fate-ffmpeg-map-best-bandwidth-view: REF = $(SRC_PATH)/tests/ref/fate/ffmpeg-map-best-resolution
+fate-ffmpeg-map-best-bandwidth-audio: CMD = run_with_temp \
+  "$(SPEC_BW_FFMPEG) -map 0:v:best_bandwidth -map 0:a -c copy -f nut -y" \
+  "ffprobe$(PROGSSUF)$(EXESUF) -v error -show_entries stream=codec_type,width,height -of compact=p=0:nk=1" nut
+fate-ffmpeg-map-best-bandwidth-audio: REF = $(SRC_PATH)/tests/ref/fate/ffmpeg-map-best-resolution-audio
+fate-ffmpeg-map-best-bandwidth-invalid: CMD = ffmpeg -i $(SPEC_BW_FILE) -map 0:a:best_bandwidth -f null -; test $$? -ne 0
+fate-ffmpeg-map-best-bandwidth-invalid: CMP = null
+fate-ffmpeg-map-best-bandwidth-invalid-index: CMD = ffmpeg -i $(SPEC_BW_FILE) -map 0:v:0:best_bandwidth -f null -; test $$? -ne 0
+fate-ffmpeg-map-best-bandwidth-invalid-index: CMP = null
+fate-ffmpeg-map-best-bandwidth-invalid-suffix: CMD = ffmpeg -i $(SPEC_BW_FILE) -map 0:v:best_bandwidth_extra -f null -; test $$? -ne 0
+fate-ffmpeg-map-best-bandwidth-invalid-suffix: CMP = null
+fate-ffmpeg-map-best-bandwidth-missing: CMD = ffmpeg -i $(SPEC_BW_FILE) -map 0:v:h264:best_bandwidth -f null -; test $$? -ne 0
+fate-ffmpeg-map-best-bandwidth-missing: CMP = null
+
+FATE_SPEC_BW-$(call ALLYES, $(SPEC_RES_DEPS)) += fate-ffmpeg-map-best-bandwidth \
+  fate-ffmpeg-map-best-bandwidth-codec fate-ffmpeg-map-best-bandwidth-negative \
+  fate-ffmpeg-map-best-bandwidth-optional fate-ffmpeg-map-best-bandwidth-view fate-ffmpeg-map-best-bandwidth-audio
+FATE_SPEC_BW-$(call ALLYES, $(SPEC_RES_DEPS) NULL_MUXER) += \
+  fate-ffmpeg-map-best-bandwidth-invalid fate-ffmpeg-map-best-bandwidth-invalid-index \
+  fate-ffmpeg-map-best-bandwidth-invalid-suffix fate-ffmpeg-map-best-bandwidth-missing
+$(FATE_SPEC_BW-yes): tests/data/spec-bandwidth.nut
+FATE_FFMPEG_FFPROBE += $(FATE_SPEC_BW-yes)
+
+fate-ffmpeg-map-best-bandwidth-unknown: CMD = ffmpeg -i $(TARGET_PATH)/tests/data/spec-bandwidth-unknown.nut -map 0:v:best_bandwidth -f null -; test $$? -ne 0
+fate-ffmpeg-map-best-bandwidth-unknown: CMP = null
+fate-ffmpeg-map-best-bandwidth-unknown-optional: CMD = run_with_temp \
+  "$(FFMPEG) -nostdin -loglevel error -i $(TARGET_PATH)/tests/data/spec-bandwidth-unknown.nut -map 0:v:best_bandwidth? -map 0:v:0 -c copy -f nut -y" \
+  "$(SPEC_RES_PROBE)" nut
+fate-ffmpeg-map-best-bandwidth-unknown-optional: REF = $(SRC_PATH)/tests/ref/fate/ffmpeg-map-best-resolution-optional
+FATE_SPEC_BW_UNKNOWN-$(call ALLYES, $(SPEC_RES_DEPS)) += fate-ffmpeg-map-best-bandwidth-unknown-optional
+FATE_SPEC_BW_UNKNOWN-$(call ALLYES, $(SPEC_RES_DEPS) NULL_MUXER) += fate-ffmpeg-map-best-bandwidth-unknown
+$(FATE_SPEC_BW_UNKNOWN-yes): tests/data/spec-bandwidth-unknown.nut
+FATE_FFMPEG_FFPROBE += $(FATE_SPEC_BW_UNKNOWN-yes)
+
+fate-ffmpeg-map-best-bandwidth-bitrate: CMD = run_with_temp \
+  "$(FFMPEG) -nostdin -loglevel error -i $(TARGET_PATH)/tests/data/spec-bandwidth.mp4 -map 0:v:best_bandwidth -c copy -f nut -y" \
+  "$(SPEC_RES_PROBE)" nut
+fate-ffmpeg-map-best-bandwidth-bitrate: REF = $(SRC_PATH)/tests/ref/fate/ffmpeg-map-best-resolution-optional
+FATE_SPEC_BW_BITRATE-$(call ALLYES, LAVFI_INDEV TESTSRC2_FILTER WRAPPED_AVFRAME_DECODER MPEG4_ENCODER MPEG4_DECODER MP4_MUXER MOV_DEMUXER NUT_MUXER NUT_DEMUXER FILE_PROTOCOL) += fate-ffmpeg-map-best-bandwidth-bitrate
+$(FATE_SPEC_BW_BITRATE-yes): tests/data/spec-bandwidth.mp4
+FATE_FFMPEG_FFPROBE += $(FATE_SPEC_BW_BITRATE-yes)
+
+fate-ffmpeg-map-best-bandwidth-dash: CMD = run_with_temp \
+  "$(FFMPEG) -nostdin -loglevel error -i $(SPEC_RES_ADAPTIVE)/stream.mpd -map 0:v:best_bandwidth -c copy -f nut -y" \
+  "$(SPEC_RES_PROBE)" nut
+fate-ffmpeg-map-best-bandwidth-hls: CMD = run_with_temp \
+  "$(FFMPEG) -nostdin -loglevel error -i $(SPEC_RES_ADAPTIVE)/master.m3u8 -map 0:v:best_bandwidth -c copy -f nut -y" \
+  "$(SPEC_RES_PROBE)" nut
+fate-ffmpeg-map-best-bandwidth-hls-program: CMD = run_with_temp \
+  "$(FFMPEG) -nostdin -loglevel error -i $(SPEC_RES_ADAPTIVE)/master.m3u8 -map 0:p:1:v:best_bandwidth -c copy -f nut -y" \
+  "$(SPEC_RES_PROBE)" nut
+fate-ffmpeg-map-best-bandwidth-dash fate-ffmpeg-map-best-bandwidth-hls: REF = $(SRC_PATH)/tests/ref/fate/ffmpeg-map-best-resolution-optional
+fate-ffmpeg-map-best-bandwidth-hls-program: REF = $(SRC_PATH)/tests/ref/fate/ffmpeg-map-best-resolution
+FATE_SPEC_BW_ADAPTIVE-$(call ALLYES, $(SPEC_RES_ADAPTIVE_DEPS) DASH_DEMUXER) += fate-ffmpeg-map-best-bandwidth-dash
+FATE_SPEC_BW_ADAPTIVE-$(call ALLYES, $(SPEC_RES_ADAPTIVE_DEPS) HLS_DEMUXER) += fate-ffmpeg-map-best-bandwidth-hls fate-ffmpeg-map-best-bandwidth-hls-program
+$(FATE_SPEC_BW_ADAPTIVE-yes): tests/data/spec-resolution-adaptive/stream.mpd
+FATE_FFMPEG_FFPROBE += $(FATE_SPEC_BW_ADAPTIVE-yes)
+
+fate-ffmpeg-map-best-bandwidth-priority-dash: CMD = run_with_temp \
+  "$(FFMPEG) -nostdin -loglevel error -i $(TARGET_PATH)/tests/data/spec-bandwidth-adaptive/stream.mpd -map 0:v:best_bandwidth -c copy -f nut -y" \
+  "$(SPEC_RES_PROBE)" nut
+fate-ffmpeg-map-best-bandwidth-priority-hls: CMD = run_with_temp \
+  "$(FFMPEG) -nostdin -loglevel error -i $(TARGET_PATH)/tests/data/spec-bandwidth-adaptive/master.m3u8 -map 0:v:best_bandwidth -c copy -f nut -y" \
+  "$(SPEC_RES_PROBE)" nut
+fate-ffmpeg-map-best-bandwidth-priority-dash fate-ffmpeg-map-best-bandwidth-priority-hls: REF = $(SRC_PATH)/tests/ref/fate/ffmpeg-map-best-resolution
+FATE_SPEC_BW_PRIORITY-$(call ALLYES, $(SPEC_RES_ADAPTIVE_DEPS) DASH_DEMUXER) += fate-ffmpeg-map-best-bandwidth-priority-dash
+FATE_SPEC_BW_PRIORITY-$(call ALLYES, $(SPEC_RES_ADAPTIVE_DEPS) HLS_DEMUXER) += fate-ffmpeg-map-best-bandwidth-priority-hls
+$(FATE_SPEC_BW_PRIORITY-yes): tests/data/spec-bandwidth-adaptive/stream.mpd
+FATE_FFMPEG_FFPROBE += $(FATE_SPEC_BW_PRIORITY-yes)
+fate-ffmpeg-map-best-bandwidth-all: $(FATE_SPEC_BW-yes) $(FATE_SPEC_BW_UNKNOWN-yes) $(FATE_SPEC_BW_BITRATE-yes) $(FATE_SPEC_BW_ADAPTIVE-yes) $(FATE_SPEC_BW_PRIORITY-yes)
+
 # test heif image merging using internally defined filtegraphs
 # picking the stream group if not mapping any specific stream
 fate-ffmpeg-heif-merge: CMD = framecrc -i $(TARGET_SAMPLES)/heif-conformance/C007.heic

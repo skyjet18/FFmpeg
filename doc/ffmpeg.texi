@@ -2208,6 +2208,24 @@ file with the index @var{input_file_id}. If @var{stream_specifier} is given,
 only those streams that match the specifier are used (see the
 @ref{Stream specifiers} section for the @var{stream_specifier} syntax).
 
+For video, @code{best_resolution} may be used in place of a stream index to
+select the matching stream with the greatest known height, for example
+@code{-map 0:v:best_resolution}. If multiple streams have the same height,
+the first is selected. Streams with unknown heights are not considered; if no
+matching stream has a known height, the map fails unless it is optional.
+Selection uses the streams and dimensions available when the input is probed.
+It does not dynamically switch representations, and input options that exclude
+streams also limit the candidates. Audio can be mapped separately, for example
+with @code{-map 0:v:best_resolution -map 0:a?}.
+
+Similarly, @code{best_bandwidth} selects the matching video stream with the
+highest known bandwidth or bitrate, for example @code{-map 0:v:best_bandwidth}.
+It uses the stream's @code{variant_bitrate} metadata when it contains a positive
+number, falling back to the codec bitrate otherwise. Variant bandwidth may
+include other streams, such as audio, rather than video alone. Streams without
+a positive value are not considered; ties, optional maps, and the timing of
+selection follow the same rules as @code{best_resolution}.
+
 A @code{-} character before the stream identifier creates a "negative" mapping.
 It disables matching streams from already created mappings.
 

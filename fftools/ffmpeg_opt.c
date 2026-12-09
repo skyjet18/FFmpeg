@@ -20,6 +20,7 @@
 
 #include "config.h"
 
+#include <errno.h>
 #include <stdint.h>
 
 #if HAVE_SYS_RESOURCE_H
@@ -584,6 +585,7 @@ static int opt_map(void *optctx, const char *opt, const char *arg)
     } else {
         ViewSpecifier vs;
         char *endptr;
+        int best_stream = -1, best_selector = 0;
 
         file_idx = strtol(arg, &endptr, 0);
         if (file_idx >= nb_input_files || file_idx < 0) {
@@ -600,6 +602,57 @@ static int opt_map(void *optctx, const char *opt, const char *arg)
         }
 
         arg = ss.remainder ? ss.remainder : "";
+
+        if ((!strncmp(arg, "best_resolution", sizeof("best_resolution") - 1) &&
+             (!arg[sizeof("best_resolution") - 1] ||
+              arg[sizeof("best_resolution") - 1] == ':' ||
+              arg[sizeof("best_resolution") - 1] == '?')) ||
+            (!strncmp(arg, "best_bandwidth", sizeof("best_bandwidth") - 1) &&
+             (!arg[sizeof("best_bandwidth") - 1] ||
+              arg[sizeof("best_bandwidth") - 1] == ':' ||
+              arg[sizeof("best_bandwidth") - 1] == '?'))) {
+            int bandwidth = !strncmp(arg, "best_bandwidth", sizeof("best_bandwidth") - 1);
+            const char *selector = bandwidth ? "best_bandwidth" : "best_resolution";
+            int64_t best_value = 0;
+
+            if (ss.media_type != AVMEDIA_TYPE_VIDEO || ss.idx >= 0) {
+                av_log(NULL, AV_LOG_ERROR,
+                       "%s requires a video stream specifier without an index\n", selector);
+                ret = AVERROR(EINVAL);
+                goto fail;
+            }
+            best_selector = 1;
+            arg += strlen(selector);
+            if (*arg == ':')
+                arg++;
+
+            for (i = 0; i < input_files[file_idx]->nb_streams; i++) {
+                AVStream *stream = input_files[file_idx]->ctx->streams[i];
+                int64_t value = stream->codecpar->height;
+
+                if (bandwidth) {
+                    const AVDictionaryEntry *tag = av_dict_get(stream->metadata, "variant_bitrate", NULL, 0);
+
+                    value = stream->codecpar->bit_rate;
+                    if (tag) {
+                        int64_t advertised;
+                        char *end;
+
+                        errno = 0;
+                        advertised = strtoll(tag->value, &end, 10);
+                        if (!errno && end != tag->value && !*end && advertised > 0)
+                            value = advertised;
+                    }
+                }
+
+                if (value > best_value &&
+                    stream_specifier_match(&ss, input_files[file_idx]->ctx,
+                                           stream, NULL)) {
+                    best_value = value;
+                    best_stream = i;
+                }
+            }
+        }
 
         ret = view_specifier_parse(&arg, &vs);
         if (ret < 0)
@@ -624,6 +677,7 @@ static int opt_map(void *optctx, const char *opt, const char *arg)
                     !m->linklabel &&
                     m->stream_index >= 0 &&
                     m->stream_index < input_files[m->file_index]->nb_streams &&
+                    (!best_selector || m->stream_index == best_stream) &&
                     stream_specifier_match(&ss,
                                            input_files[m->file_index]->ctx,
                                            input_files[m->file_index]->ctx->streams[m->stream_index],
@@ -632,6 +686,8 @@ static int opt_map(void *optctx, const char *opt, const char *arg)
             }
         else
             for (i = 0; i < input_files[file_idx]->nb_streams; i++) {
+                if (best_selector && i != best_stream)
+                    continue;
                 if (!stream_specifier_match(&ss,
                                             input_files[file_idx]->ctx,
                                             input_files[file_idx]->ctx->streams[i],
