@@ -560,11 +560,16 @@ def check_tls(ffmpeg):
         expected = {"master.m3u8", "tls.m3u8", "aes.key"} | {
             file.name for file in root.glob("tls-*.ts")}
         assert len(expected) >= 6, expected
+        verify = ("-tls_verify", "1")
         ca = ("-ca_file", str(root / "ca.pem"))
         client = ("-cert_file", str(root / "client.pem"), "-key_file", str(root / "client.key"))
 
-        for client_auth, options, success in ((False, (), False), (False, ca, True),
-                                              (True, ca, False), (True, ca + client, True)):
+        for client_auth, options, success in ((False, (), True),
+                                              (False, ("-tls_verify", "0"), True),
+                                              (False, verify, False),
+                                              (False, verify + ca, True),
+                                              (True, verify + ca, False),
+                                              (True, verify + ca + client, True)):
             context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             context.load_cert_chain(root / "server.pem", root / "server.key")
             if client_auth:
@@ -588,7 +593,7 @@ def check_tls(ffmpeg):
                 assert set(server.requested) == expected, (
                     state, sorted(expected - set(server.requested)), log)
             else:
-                # the certificate is checked: the master playlist itself fails
+                # The TLS handshake fails before the master playlist is requested.
                 assert result.returncode and not server.requested, (state, server.requested, log)
             print(f"PASS HLS over https client_auth={client_auth} options={state[1]}: "
                   + ("all playlists, keys and segments read" if success else "refused"))
