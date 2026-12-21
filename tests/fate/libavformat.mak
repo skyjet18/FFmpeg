@@ -129,6 +129,11 @@ fate-mpegts-probe: libavformat/tests/mpegts_probe$(EXESUF)
 fate-mpegts-probe: CMD = run libavformat/tests/mpegts_probe$(EXESUF)
 fate-mpegts-probe: CMP = null
 
+FATE_LIBAVFORMAT-$(CONFIG_DASH_DEMUXER) += fate-dash-live
+fate-dash-live: libavformat/tests/dash_live$(EXESUF)
+fate-dash-live: CMD = run libavformat/tests/dash_live$(EXESUF)
+fate-dash-live: CMP = null
+
 FATE_LIBAVFORMAT-$(CONFIG_IMF_DEMUXER) += fate-imf
 fate-imf: libavformat/tests/imf$(EXESUF)
 fate-imf: CMD = run libavformat/tests/imf$(EXESUF)
