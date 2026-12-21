@@ -135,6 +135,12 @@ typedef struct MOVEncryptionIndex {
     unsigned int nb_encrypted_samples;
     AVEncryptionInfo **encrypted_samples;
 
+    uint8_t *seig_kids;
+    uint32_t seig_kid_count;
+    uint32_t seig_default_group_description_index;
+    MOVSbgp *seig_group;
+    uint32_t seig_group_count;
+
     uint8_t* auxiliary_info_sizes;
     size_t auxiliary_info_sample_count;
     uint8_t auxiliary_info_default_size;

@@ -18,6 +18,8 @@ FATE_MOV-$(call FRAMEMD5, MOV, H264, FPS_FILTER) += fate-mov-stream-shorter-than
 
 FATE_MOV-$(call FRAMEMD5, MOV, MPEG4) += fate-mov-invalid-elst-entry-count \
 
+FATE_MOV_FFMPEG-$(call FRAMEMD5, MOV, MPEG4) += fate-mov-frag-encrypted-seig-kid
+
 FATE_MOV-$(call FRAMEMD5, MOV, HEVC) += fate-mov-ibi-elst-starts-b \
            fate-mov-elst-ends-betn-b-and-i \
 
@@ -69,6 +71,9 @@ fate-mov-3elist-encrypted-kid: CMD = framemd5 -decryption_keys 12345678901234567
 
 # Fragmented encryption with senc boxes in movie fragments, using the decryption_keys option.
 fate-mov-frag-encrypted-kid: CMD = framemd5 -decryption_keys abba271e8bcf552bbd2e86a434a9a5d9=12345678901234567890123456789012 -i $(TARGET_SAMPLES)/mov/mov-frag-encrypted.mp4
+
+# Fragmented encryption with a zero tenc KID and a fragment-local seig KID.
+fate-mov-frag-encrypted-seig-kid: CMD = framemd5 -decryption_keys 112233445566778899aabbccddeeff00=00112233445566778899aabbccddeeff -i $(SRC_PATH)/tests/fate/mov-frag-encrypted-seig-kid.mp4
 
 # Full-sample encryption and constant IV using only tenc atom (no senc/saio/saiz), using the decryption_keys option.
 fate-mov-tenc-only-encrypted-kid: CMD = framemd5 -decryption_keys abba271e8bcf552bbd2e86a434a9a5d9=12345678901234567890123456789012 -i $(TARGET_SAMPLES)/mov/mov-tenc-only-encrypted.mp4
