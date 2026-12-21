@@ -119,6 +119,16 @@ fate-hls-parse-master-media-start: CMD = run libavformat/tests/hls$(EXESUF) $(TA
 
 FATE_LIBAVFORMAT-$(call ALLYES, HLS_DEMUXER FILE_PROTOCOL) += $(FATE_HLS_PARSE)
 
+FATE_LIBAVFORMAT-$(CONFIG_MPEGTS_MUXER) += fate-mpegtsenc
+fate-mpegtsenc: libavformat/tests/mpegtsenc$(EXESUF)
+fate-mpegtsenc: CMD = run libavformat/tests/mpegtsenc$(EXESUF)
+fate-mpegtsenc: CMP = null
+
+FATE_LIBAVFORMAT-$(call ALLYES, MPEGTS_MUXER MPEGTS_DEMUXER) += fate-mpegts-probe
+fate-mpegts-probe: libavformat/tests/mpegts_probe$(EXESUF)
+fate-mpegts-probe: CMD = run libavformat/tests/mpegts_probe$(EXESUF)
+fate-mpegts-probe: CMP = null
+
 FATE_LIBAVFORMAT-$(CONFIG_IMF_DEMUXER) += fate-imf
 fate-imf: libavformat/tests/imf$(EXESUF)
 fate-imf: CMD = run libavformat/tests/imf$(EXESUF)
