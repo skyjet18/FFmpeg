@@ -290,6 +290,11 @@ which streams to actually receive.
 Each stream mirrors the @code{id} and @code{bandwidth} properties from the
 @code{<Representation>} as metadata keys named "id" and "variant_bitrate" respectively.
 
+For live media fragments, transient open failures (including HTTP 404 and 5xx)
+are retried at most twice, with interruptible 400 millisecond waits. VOD,
+initialization sections, and permanent errors such as HTTP 401/403 are not
+retried by this recovery path.
+
 @subsection Options
 
 This demuxer accepts the following option:
@@ -302,6 +307,36 @@ Default 16-byte key, in hex, to decrypt files encrypted using ISO Common Encrypt
 @item cenc_decryption_keys
 Dictionary of 16-byte key ID => 16-byte key, both in hex, to decrypt files encrypted using ISO Common Encryption
 (CENC/AES-128 CTR; ISO/IEC 23001-7).
+
+@item cenc_decryption_key_url
+URL template that the demuxers of the representations open for the key of a key ID
+that @option{cenc_decryption_keys} does not have; see @option{decryption_key_url} of
+the mov demuxer. The requests go through the @code{io_open} callback of this
+context; every key ID is requested once for the whole stream. The @code{cenc:pssh}
+boxes of the @code{ContentProtection} elements of the AdaptationSet and the
+Representation are part of @code{@{pssh@}}.
+The MPD may also provide a @code{cenc_decryption_key_url} element, which
+overrides this option. Relative URLs in that element are resolved against the
+manifest URL after redirects.
+
+@item dash_subtitle_default_discard
+Initially discard all manifest subtitle representations, including unprobed
+streams. Disabled by default. Interactive players can enable this before
+probing to prevent sparse, unselected subtitles from starving audio/video,
+then set the chosen stream's discard flag to @code{AVDISCARD_DEFAULT}.
+
+@item inherit_manifest_query
+Add the query of the manifest URL (after redirects) to the URL of every
+segment and initialization section. Relative segment URLs lose the query of
+the manifest URL by the rules of URL resolution; CDNs that sign the manifest
+URL with a token often expect the same token on every segment. Disabled by
+default.
+
+@item url_add_query
+A query string, e.g. an access token, to add to the URL of every segment and
+initialization section, after the query of @option{inherit_manifest_query}.
+A leading @code{?} or @code{&} is ignored. A parameter the segment URL has
+already is not added a second time.
 
 @end table
 
