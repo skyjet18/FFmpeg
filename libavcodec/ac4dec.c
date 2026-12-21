@@ -42,6 +42,7 @@
 #define MAX_QMF_TSLOTS 32
 #define MAX_QMF_BANDS 64
 #define MAX_SBG_NOISE 5
+#define MAX_SBG_PATCHES 5
 #define MAX_ATSG_NOISE 2
 #define MAX_ASPX_SIGNAL 5
 
@@ -179,13 +180,13 @@ typedef struct SubstreamChannel {
     uint8_t atsg_noise[MAX_ASPX_SIGNAL];
     int     previous_stop_pos;
 
-    int     sbg_noise[MAX_SBG_NOISE];
+    int     sbg_noise[MAX_SBG_NOISE + 1];
     int     sbg_sig_lowres[24];
     int     sbg_sig_highres[24];
     int     sbg_lim[32];
-    int     sbg_patches[MAX_SBG_NOISE];
-    int     sbg_patch_num_sb[MAX_SBG_NOISE];
-    int     sbg_patch_start_sb[MAX_SBG_NOISE];
+    int     sbg_patches[MAX_SBG_PATCHES + 1];
+    int     sbg_patch_num_sb[MAX_SBG_PATCHES + 1];
+    int     sbg_patch_start_sb[MAX_SBG_PATCHES + 1];
     int     sbg_master[24];
 
     int     num_sbg_sig[6];
@@ -792,21 +793,26 @@ static av_cold int ac4_decode_init(AVCodecContext *avctx)
     return 0;
 }
 
+/* Larger values are invalid; callers shift and multiply them by up to 2^15. */
+#define VARIABLE_BITS_MAX 0xFFFF
+
 static int variable_bits(GetBitContext *gb, int bits)
 {
-    int value = 0;
+    unsigned value = 0;
     int read_more;
 
     do {
         value += get_bits(gb, bits);
         read_more = get_bits1(gb);
         if (read_more) {
+            if (value > VARIABLE_BITS_MAX)
+                return VARIABLE_BITS_MAX;
             value <<= bits;
             value += 1 << bits;
         }
     } while (read_more);
 
-    return value;
+    return FFMIN(value, VARIABLE_BITS_MAX);
 }
 
 static int check_sequence(AC4DecodeContext *s)
@@ -1627,6 +1633,16 @@ static int ac4_toc(AC4DecodeContext *s)
     s->fs_index = get_bits1(gb);
     s->frame_rate_index = get_bits(gb, 4);
     av_log(s->avctx, AV_LOG_DEBUG, "frame_rate_index: %d\n", s->frame_rate_index);
+    if (!frame_len_base_48khz[s->frame_rate_index]) {
+        av_log(s->avctx, AV_LOG_ERROR, "reserved frame_rate_index: %d\n", s->frame_rate_index);
+        return AVERROR_INVALIDDATA;
+    }
+    if (s->frame_len_base && s->frame_len_base != frame_len_base_48khz[s->frame_rate_index]) {
+        /* the transform, overlap and QMF state of all channels depends on it */
+        av_log(s->avctx, AV_LOG_VERBOSE, "frame length changed, resetting\n");
+        memset(&s->substream, 0, sizeof(s->substream));
+        s->first_frame = 1;
+    }
     s->frame_len_base = frame_len_base_48khz[s->frame_rate_index];
     s->num_ts_in_ats = get_num_ts_in_ats(s->frame_len_base);
     s->frame_len_base_idx = frame_len_base_idx_48khz[s->frame_rate_index];
@@ -2323,6 +2339,9 @@ static int sf_info(AC4DecodeContext *s, Substream *ss,
     if (spec_frontend == SF_ASF) {
         asf_transform_info(s, ss, ssch);
         ret = asf_psy_info(s, ss, ssch, dual_maxsfb, side_limited);
+        /* do not leave a max_sfb that does not match the transform */
+        if (ret < 0)
+            ssch->scp.num_window_groups = 0;
     }
 
     return ret;
@@ -2669,6 +2688,10 @@ static int ext_decode(AC4DecodeContext *s)
     GetBitContext *gb = &s->gbc;
     int N_ext = get_unary(gb, 0, 17);
 
+    /* larger values do not fit into quant_lut[] */
+    if (N_ext > 8)
+        return AVERROR_INVALIDDATA;
+
     return (1 << (N_ext + 4)) + get_bits_long(gb, N_ext + 4);
 }
 
@@ -2759,10 +2782,15 @@ static int asf_spectral_data(AC4DecodeContext *s, Substream *ss, SubstreamChanne
                     }
 
                     if (ssch->sect_cb[g][i] == 11) {
-                        if (ssch->quant_spec[k] == 16)
-                            ssch->quant_spec[k] = ext_decode(s);
-                        if (ssch->quant_spec[k+1] == 16)
-                            ssch->quant_spec[k+1] = ext_decode(s);
+                        for (int n = 0; n < 2; n++) {
+                            if (ssch->quant_spec[k+n] == 16) {
+                                int ext = ext_decode(s);
+
+                                if (ext < 0)
+                                    return ext;
+                                ssch->quant_spec[k+n] = ext;
+                            }
+                        }
                     }
 
                     if (sign0)
@@ -2921,9 +2949,13 @@ static int stereo_data(AC4DecodeContext *s, Substream *ss, int iframe)
             return ret;
     } else {
         ss->spec_frontend_l = get_bits1(gb);
-        sf_info(s, ss, 0, ss->spec_frontend_l, 0, 0);
+        ret = sf_info(s, ss, 0, ss->spec_frontend_l, 0, 0);
+        if (ret < 0)
+            return ret;
         ss->spec_frontend_r = get_bits1(gb);
-        sf_info(s, ss, 1, ss->spec_frontend_r, 0, 0);
+        ret = sf_info(s, ss, 1, ss->spec_frontend_r, 0, 0);
+        if (ret < 0)
+            return ret;
     }
 
     ret = sf_data(s, ss, 0, iframe, ss->spec_frontend_l);
@@ -3064,34 +3096,47 @@ static int aspx_atsg(AC4DecodeContext *s, Substream *ss, SubstreamChannel *ssch,
         for (int atsg = 1; atsg < num_atsg_sig; atsg++)
             ssch->atsg_freqres[atsg] = ssch->atsg_freqres[0];
     } else {
+        int border[MAX_ASPX_SIGNAL + 1] = { 0 };
+
         switch (ssch->aspx_int_class) {
         case FIXVAR:
-            ssch->atsg_sig[0] = 0;
-            ssch->atsg_sig[num_atsg_sig] = ssch->aspx_var_bord_right + s->num_aspx_timeslots;
+            border[0] = 0;
+            border[num_atsg_sig] = ssch->aspx_var_bord_right + s->num_aspx_timeslots;
             for (int tsg = 0; tsg < ssch->aspx_num_rel_right; tsg++)
-                ssch->atsg_sig[num_atsg_sig-tsg-1] = ssch->atsg_sig[num_atsg_sig-tsg] - ssch->aspx_rel_bord_right[tsg];
+                border[num_atsg_sig-tsg-1] = border[num_atsg_sig-tsg] - ssch->aspx_rel_bord_right[tsg];
             break;
         case VARFIX:
             if (iframe)
-                ssch->atsg_sig[0] = ssch->aspx_var_bord_left;
+                border[0] = ssch->aspx_var_bord_left;
             else
-                ssch->atsg_sig[0] = ssch->previous_stop_pos - s->num_aspx_timeslots;
-            ssch->atsg_sig[num_atsg_sig] = s->num_aspx_timeslots;
+                border[0] = ssch->previous_stop_pos - s->num_aspx_timeslots;
+            border[num_atsg_sig] = s->num_aspx_timeslots;
             for (int tsg = 0; tsg < ssch->aspx_num_rel_left; tsg++)
-                ssch->atsg_sig[tsg+1] = ssch->atsg_sig[tsg] + ssch->aspx_rel_bord_left[tsg];
+                border[tsg+1] = border[tsg] + ssch->aspx_rel_bord_left[tsg];
             break;
         case VARVAR:
             if (iframe)
-                ssch->atsg_sig[0] = ssch->aspx_var_bord_left;
+                border[0] = ssch->aspx_var_bord_left;
             else
-                ssch->atsg_sig[0] = ssch->previous_stop_pos - s->num_aspx_timeslots;
-            ssch->atsg_sig[num_atsg_sig] = ssch->aspx_var_bord_right + s->num_aspx_timeslots;
+                border[0] = ssch->previous_stop_pos - s->num_aspx_timeslots;
+            border[num_atsg_sig] = ssch->aspx_var_bord_right + s->num_aspx_timeslots;
             for (int tsg = 0; tsg < ssch->aspx_num_rel_left; tsg++)
-                ssch->atsg_sig[tsg+1] = ssch->atsg_sig[tsg] + ssch->aspx_rel_bord_left[tsg];
+                border[tsg+1] = border[tsg] + ssch->aspx_rel_bord_left[tsg];
             for (int tsg = 0; tsg < ssch->aspx_num_rel_right; tsg++)
-                ssch->atsg_sig[num_atsg_sig-tsg-1] = ssch->atsg_sig[num_atsg_sig-tsg] - ssch->aspx_rel_bord_right[tsg];
+                border[num_atsg_sig-tsg-1] = border[num_atsg_sig-tsg] - ssch->aspx_rel_bord_right[tsg];
             break;
         }
+
+        /* Only the last border may lie beyond the frame, it is clipped below. */
+        for (int atsg = 0; atsg < num_atsg_sig; atsg++) {
+            if (border[atsg] < 0 || border[atsg] >= border[atsg + 1] ||
+                border[atsg] >= s->num_aspx_timeslots) {
+                av_log(s->avctx, AV_LOG_ERROR, "invalid aspx time slot group borders\n");
+                return AVERROR_INVALIDDATA;
+            }
+        }
+        for (int atsg = 0; atsg <= num_atsg_sig; atsg++)
+            ssch->atsg_sig[atsg] = border[atsg];
 
         ssch->atsg_noise[0] = ssch->atsg_sig[0];
         ssch->atsg_noise[num_atsg_noise] = ssch->atsg_sig[num_atsg_sig];
@@ -3127,6 +3172,7 @@ static int aspx_atsg(AC4DecodeContext *s, Substream *ss, SubstreamChannel *ssch,
 static int aspx_framing(AC4DecodeContext *s, Substream *ss, SubstreamChannel *ssch, const int iframe)
 {
     GetBitContext *gb = &s->gbc;
+    int num_env;
 
     ssch->aspx_num_rel_left = 0;
     ssch->aspx_num_rel_right = 0;
@@ -3140,11 +3186,12 @@ static int aspx_framing(AC4DecodeContext *s, Substream *ss, SubstreamChannel *ss
 
     switch (ssch->aspx_int_class) {
     case FIXFIX:
-        ssch->aspx_num_env = 1 << get_bits(gb, 1 + ss->aspx_num_env_bits_fixfix);
-        if (ssch->aspx_num_env > 4) {
-            av_log(s->avctx, AV_LOG_ERROR, "invalid aspx num env in FIXFIX: %d\n", ssch->aspx_num_env);
+        num_env = 1 << get_bits(gb, 1 + ss->aspx_num_env_bits_fixfix);
+        if (num_env > 4) {
+            av_log(s->avctx, AV_LOG_ERROR, "invalid aspx num env in FIXFIX: %d\n", num_env);
             return AVERROR_INVALIDDATA;
         }
+        ssch->aspx_num_env = num_env;
 
         if (ss->aspx_freq_res_mode == 0)
             ssch->aspx_freq_res[0] = get_bits1(gb);
@@ -3178,11 +3225,12 @@ static int aspx_framing(AC4DecodeContext *s, Substream *ss, SubstreamChannel *ss
     if (ssch->aspx_int_class != FIXFIX) {
         int ptr_bits;
 
-        ssch->aspx_num_env = ssch->aspx_num_rel_left + ssch->aspx_num_rel_right + 1;
-        if (ssch->aspx_num_env > 5) {
-            av_log(s->avctx, AV_LOG_ERROR, "invalid aspx num env: %d (class %d)\n", ssch->aspx_num_env, ssch->aspx_int_class);
+        num_env = ssch->aspx_num_rel_left + ssch->aspx_num_rel_right + 1;
+        if (num_env > MAX_ASPX_SIGNAL) {
+            av_log(s->avctx, AV_LOG_ERROR, "invalid aspx num env: %d (class %d)\n", num_env, ssch->aspx_int_class);
             return AVERROR_INVALIDDATA;
         }
+        ssch->aspx_num_env = num_env;
 
         ptr_bits = ceilf(logf(ssch->aspx_num_env + 2) / logf(2));
         av_assert2(ptr_bits > 0);
@@ -3441,6 +3489,11 @@ static int aspx_elements(AC4DecodeContext *s, Substream *ss, SubstreamChannel *s
     ssch->sba = ssch->sbg_master[0];
     ssch->sbz = ssch->sbg_master[ssch->num_sbg_master];
 
+    if (ssch->aspx_xover_subband_offset >= ssch->num_sbg_master) {
+        av_log(s->avctx, AV_LOG_ERROR, "invalid aspx xover subband offset: %d\n",
+               ssch->aspx_xover_subband_offset);
+        return AVERROR_INVALIDDATA;
+    }
     ssch->num_sbg_sig_highres = ssch->num_sbg_master - ssch->aspx_xover_subband_offset;
     av_log(s->avctx, AV_LOG_DEBUG, "num_sbg_sig_highres: %d\n", ssch->num_sbg_sig_highres);
     for (int sbg = 0; sbg <= ssch->num_sbg_sig_highres; sbg++)
@@ -3472,7 +3525,7 @@ static int aspx_elements(AC4DecodeContext *s, Substream *ss, SubstreamChannel *s
     ssch->num_sbg_sig[1] = ssch->num_sbg_sig_highres;
 
     ssch->num_sbg_noise = FFMAX(1, floorf(ss->aspx_noise_sbg * log2f(ssch->sbz / (float)ssch->sbx) + 0.5f));
-    if (ssch->num_sbg_noise > 5) {
+    if (ssch->num_sbg_noise > MAX_SBG_NOISE) {
         av_log(s->avctx, AV_LOG_ERROR, "invalid num sbg noise: %d\n", ssch->num_sbg_noise);
         return AVERROR_INVALIDDATA;
     }
@@ -3519,6 +3572,9 @@ static int aspx_elements(AC4DecodeContext *s, Substream *ss, SubstreamChannel *s
             odd = (sb - 2 + ssch->sba) % 2;
         }
 
+        if (ssch->num_sbg_patches > MAX_SBG_PATCHES)
+            return AVERROR_INVALIDDATA;
+
         ssch->sbg_patch_num_sb[ssch->num_sbg_patches] = FFMAX(sb - usb, 0);
         ssch->sbg_patch_start_sb[ssch->num_sbg_patches] = ssch->sba - odd - FFMAX(sb - usb, 0);
         if (ssch->sbg_patch_num_sb[ssch->num_sbg_patches] > 0) {
@@ -3536,7 +3592,7 @@ static int aspx_elements(AC4DecodeContext *s, Substream *ss, SubstreamChannel *s
     if ((ssch->num_sbg_patches > 1) && (ssch->sbg_patch_num_sb[ssch->num_sbg_patches - 1] < 3))
         ssch->num_sbg_patches--;
 
-    if (ssch->num_sbg_patches > 5)
+    if (ssch->num_sbg_patches > MAX_SBG_PATCHES)
         return AVERROR_INVALIDDATA;
 
     ssch->sbg_patches[0] = ssch->sbx;
@@ -4112,13 +4168,18 @@ static int sf_info_lfe(AC4DecodeContext *s, Substream *ss,
     GetBitContext *gb = &s->gbc;
     int n_msfbl_bits = get_msfbl_bits(s->frame_len_base);
     int n_grp_bits = get_grp_bits(s, ssch);
+    int ret;
 
     ssch->scp.long_frame = 1;
     ssch->scp.max_sfb[0] = get_bits(gb, n_msfbl_bits);
     ssch->scp.num_window_groups = 1;
     ssch->scp.transf_length_idx[0] = 4;
 
-    return asf_psy_elements(s, ss, ssch, n_grp_bits);
+    ret = asf_psy_elements(s, ss, ssch, n_grp_bits);
+    if (ret < 0)
+        ssch->scp.num_window_groups = 0;
+
+    return ret;
 }
 
 static int mono_data(AC4DecodeContext *s, Substream *ss,
@@ -5567,9 +5628,8 @@ static int get_qsignal_scale_factors(AC4DecodeContext *s, Substream *ss, int ch_
                 v += delta * ssch->aspx_data[0][atsg][sbg];
             }
 
-            av_assert2(v >= -128);
-            av_assert2(v <=  128);
-            ssch->qscf_sig_sbg[atsg][sbg] = v;
+            /* the deltas are not limited by the bitstream */
+            ssch->qscf_sig_sbg[atsg][sbg] = av_clip_int8(v);
         }
     }
 
@@ -5605,8 +5665,7 @@ static int get_qnoise_scale_factors(AC4DecodeContext *s, Substream *ss, int ch_i
                 }
             }
 
-            av_assert2(ssch->qscf_noise_sbg[atsg][sbg] >= -63);
-            av_assert2(ssch->qscf_noise_sbg[atsg][sbg] <=  63);
+            ssch->qscf_noise_sbg[atsg][sbg] = av_clip(ssch->qscf_noise_sbg[atsg][sbg], -63, 63);
         }
     }
 
@@ -6018,11 +6077,13 @@ static void map_signoise(AC4DecodeContext *s, Substream *ss, int ch_id)
     for (int atsg = 0; atsg < ssch->num_atsg_sig; atsg++) {
         /* Map Signal Envelopes from subband groups to QMF subbands */
         for (int sbg = 0; sbg < ssch->num_sbg_sig[ssch->atsg_freqres[atsg]]; sbg++) {
-            for (int sb = ssch->sbg_sig[ssch->atsg_freqres[atsg]][sbg]-ssch->sbx; sb < ssch->sbg_sig[ssch->atsg_freqres[atsg]][sbg+1]-ssch->sbx; sb++)
+            for (int sb = FFMAX(ssch->sbg_sig[ssch->atsg_freqres[atsg]][sbg]-ssch->sbx, 0);
+                 sb < FFMIN(ssch->sbg_sig[ssch->atsg_freqres[atsg]][sbg+1]-ssch->sbx, MAX_QMF_BANDS); sb++)
                 ssch->scf_sig_sb[atsg][sb] = ssch->scf_sig_sbg[atsg][sbg];
         }
 
-        if (ssch->atsg_sig[atsg] == ssch->atsg_noise[atsg_noise + 1])
+        if (atsg_noise + 1 < ssch->num_atsg_noise &&
+            ssch->atsg_sig[atsg] == ssch->atsg_noise[atsg_noise + 1])
             atsg_noise++;
 
         av_assert2(atsg_noise < FF_ARRAY_ELEMS(ssch->scf_noise_sbg));
@@ -6076,13 +6137,15 @@ static void add_sinusoids(AC4DecodeContext *s, Substream *ss, int ch_id)
         for (int sbg = 0; sbg < ssch->num_sbg_sig[ssch->atsg_freqres[atsg]]; sbg++) {
             int sine_present = 0;
             /* Additional sinusoid present in SF band? */
-            for (int sb = ssch->sbg_sig[ssch->atsg_freqres[atsg]][sbg]-ssch->sbx; sb < ssch->sbg_sig[ssch->atsg_freqres[atsg]][sbg+1]-ssch->sbx; sb++) {
+            for (int sb = FFMAX(ssch->sbg_sig[ssch->atsg_freqres[atsg]][sbg]-ssch->sbx, 0);
+                 sb < FFMIN(ssch->sbg_sig[ssch->atsg_freqres[atsg]][sbg+1]-ssch->sbx, MAX_QMF_BANDS); sb++) {
                 if (ssch->sine_idx_sb[atsg][sb] == 1)
                     sine_present = 1;
             }
 
             /* Mark all subbands in current subband group accordingly */
-            for (int sb = ssch->sbg_sig[ssch->atsg_freqres[atsg]][sbg]-ssch->sbx; sb < ssch->sbg_sig[ssch->atsg_freqres[atsg]][sbg+1]-ssch->sbx; sb++) {
+            for (int sb = FFMAX(ssch->sbg_sig[ssch->atsg_freqres[atsg]][sbg]-ssch->sbx, 0);
+                 sb < FFMIN(ssch->sbg_sig[ssch->atsg_freqres[atsg]][sbg+1]-ssch->sbx, MAX_QMF_BANDS); sb++) {
                 ssch->sine_area_sb[atsg][sb] = sine_present;
             }
         }
