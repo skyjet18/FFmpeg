@@ -207,6 +207,7 @@ void avformat_free_context(AVFormatContext *s)
 #if CONFIG_LIBCURL_PROTOCOL
     ff_curl_loop_free(&si->curl_loop);
 #endif
+    av_dict_free(&si->cenc_keys);
     av_packet_free(&si->pkt);
     av_packet_free(&si->parse_pkt);
     ff_packet_list_free(&si->packet_buffer);

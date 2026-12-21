@@ -285,6 +285,7 @@ typedef struct MOVStreamContext {
         unsigned int per_sample_iv_size;  // Either 0, 8, or 16.
         AVEncryptionInfo *default_encrypted_sample;
         MOVEncryptionIndex *encryption_index;
+        uint8_t key_id[16];  // KID of the key aes_ctr or aes_ctx was set up with
     } cenc;
 
     struct IAMFDemuxContext *iamf;
@@ -386,6 +387,10 @@ typedef struct MOVContext {
     struct AVAES *aes_decrypt;
     uint8_t *decryption_default_key;
     int decryption_default_key_len;
+    uint8_t *decryption_video_key;
+    int decryption_video_key_len;
+    uint8_t *decryption_audio_key;
+    int decryption_audio_key_len;
     int enable_drefs;
     int32_t movie_display_matrix[3][3]; ///< display matrix from mvhd
     int have_read_mfra_size;
@@ -400,6 +405,9 @@ typedef struct MOVContext {
     int64_t idat_offset;
     int interleaved_read;
     AVDictionary* decryption_keys;
+    char *decryption_key_url;
+    char *decryption_pssh;
+    char *decryption_kid;
     unsigned heif_icc_profile_items;
 } MOVContext;
 
