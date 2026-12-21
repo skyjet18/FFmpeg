@@ -609,11 +609,32 @@ available in a metadata key named "variant_bitrate". It is unset when
 the stream is shared by variants with different bitrates. The value is
 always available in the corresponding program's metadata.
 
+External subtitle renditions are listed as WebVTT streams without loading
+their playlists or segments and are initially discarded. The caller can
+enable one with its discard flag; its playlist is loaded then, and its
+segments on demand, at most one segment ahead of the audio/video playback
+position. A live rendition starts at the segment selected when it is enabled,
+which is taken to start at the position played then. A missing or unreadable
+subtitle segment is skipped. Only WebVTT segments are supported: a rendition
+whose segments are in another format is dropped when it is enabled.
+
 It accepts the following options:
 
 @table @option
+@item hls_quality_mode
+Preselect a variant before opening media playlists: 0 opens all variants
+(default), 1 selects the lowest advertised bandwidth, and 2 selects the highest.
+This limits the representations available until the input is reopened. Shared
+audio and subtitle renditions belonging to the selected variant remain available.
+
+@item hls_audio_default_only
+Open only default audio renditions in groups declaring a default. Groups without
+a default retain all renditions. Disabled by default.
+
 @item live_start_index
 segment index to start live streams at (negative values are from the end).
+If not set, live streams start at -3 and unfinished EVENT playlists start at
+their first segment (unless #EXT-X-START applies with @option{prefer_x_start}).
 
 @item prefer_x_start
 prefer to use #EXT-X-START if it's in playlist instead of live_start_index.
@@ -626,6 +647,15 @@ This blocks disallowed extensions from probing
 It also requires all available segments to have matching extensions to the format
 except mpegts, which is always allowed.
 It is recommended to set the whitelists correctly instead of depending on extensions
+Enabled by default.
+
+@item skip_image_head
+Some servers put a small PNG, JPEG, GIF or WebP image in front of the MPEG-TS
+data of every segment. A segment that starts with one of these signatures and
+has a run of MPEG-TS packets within its first 64 KiB is read from the first
+packet of that run; any other segment is read unchanged. With AES-128 the
+check runs on the decrypted data. Segment names like @file{.png} are still
+subject to @option{extension_picky}.
 Enabled by default.
 
 @item max_reload
@@ -651,9 +681,33 @@ Use HTTP partial requests for downloading HTTP segments.
 @item seg_format_options
 Set options for the demuxer of media segments using a list of key=value pairs separated by @code{:}.
 
+fMP4 segments encrypted with ISO Common Encryption (cenc-aes-ctr,
+@code{#EXT-X-KEY:METHOD=SAMPLE-AES-CTR} or @code{ISO-23001-7}, e.g. Widevine or PlayReady;
+also cbcs, @code{METHOD=SAMPLE-AES} with a Widevine or PlayReady @code{KEYFORMAT}) are
+decrypted by the mov demuxer when the key is passed on here, as
+@code{decryption_key=@var{key}} or, by KID, @code{decryption_keys=@var{kid}=@var{key}}
+(one KID; both in hex). The KEY tag itself is not used for these; without one
+of the options a warning is logged and the packets stay encrypted.
+
 @item seg_max_retry
 Maximum number of times to reload a segment on error, useful when segment skip on network error is not desired.
 Default value is 0.
+
+@item cenc_decryption_key_url
+URL template that the mov demuxer of fMP4 segments in CENC opens for the key of a key ID it
+has no key for; see @option{decryption_key_url} of the mov demuxer. The requests go through
+the @code{io_open} callback of this context; every key ID is requested once.
+The @code{#EXT-X-CENC-DECRYPTION-KEY-URL} playlist tag overrides this option.
+Relative URLs in the tag are resolved against the URL of the playlist containing
+it, after redirects.
+
+The @code{EXT-X-KEY} tags of these segments are part of the request: the @code{data:} URI of a
+tag whose @code{KEYFORMAT} is a DRM system (@code{urn:uuid:@var{system id}}, e.g. Widevine, or
+@code{com.microsoft.playready}) is a @code{pssh} box in @code{@{pssh@}} (a PlayReady object is
+put into a box of its system), and the @code{KEYID} is the key ID of samples whose @code{tenc}
+box has none (all zeros). The tags in front of a segment apply to its samples, so after a key
+change in the playlist the request for the new key ID has the tags of the new key. A tag of
+another system next to them (FairPlay) is ignored.
 @end table
 
 @section image2
