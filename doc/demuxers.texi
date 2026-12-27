@@ -315,6 +315,9 @@ the mov demuxer. The requests go through the @code{io_open} callback of this
 context; every key ID is requested once for the whole stream. The @code{cenc:pssh}
 boxes of the @code{ContentProtection} elements of the AdaptationSet and the
 Representation are part of @code{@{pssh@}}.
+The manifest PSSH boxes and default key ID follow the active Period when
+playback advances or seeks to another Period; values absent in that Period
+are not retained from the previous one.
 The MPD may also provide a @code{cenc_decryption_key_url} element, which
 overrides this option. Relative URLs in that element are resolved against the
 manifest URL after redirects.

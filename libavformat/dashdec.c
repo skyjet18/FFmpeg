@@ -2493,11 +2493,23 @@ static struct fragment *dup_fragment(const struct fragment *src)
 static int load_part(DASHContext *c, struct representation *dest, const struct representation *src)
 {
     char *url_template = NULL;
+    char *cenc_pssh = NULL, *cenc_kid = NULL;
+    char *cenc_decryption_key = NULL, *cenc_decryption_keys = NULL;
     struct fragment *init = NULL, **fragments = NULL;
     struct timeline **timelines = NULL;
     int n_fragments = 0, n_timelines = 0, same_init, i;
 
     if (src->url_template && !(url_template = av_strdup(src->url_template)))
+        goto fail;
+    if (src->cenc_pssh && !(cenc_pssh = av_strdup(src->cenc_pssh)))
+        goto fail;
+    if (src->cenc_kid && !(cenc_kid = av_strdup(src->cenc_kid)))
+        goto fail;
+    if (src->cenc_decryption_key &&
+        !(cenc_decryption_key = av_strdup(src->cenc_decryption_key)))
+        goto fail;
+    if (src->cenc_decryption_keys &&
+        !(cenc_decryption_keys = av_strdup(src->cenc_decryption_keys)))
         goto fail;
     if (src->init_section && !(init = dup_fragment(src->init_section)))
         goto fail;
@@ -2522,10 +2534,18 @@ static int load_part(DASHContext *c, struct representation *dest, const struct r
                            dest->init_section->url_offset == init->url_offset &&
                            dest->init_section->size == init->size));
     av_freep(&dest->url_template);
+    av_freep(&dest->cenc_pssh);
+    av_freep(&dest->cenc_kid);
+    av_freep(&dest->cenc_decryption_key);
+    av_freep(&dest->cenc_decryption_keys);
     free_fragment(&dest->init_section);
     free_fragment_list(dest);
     free_timelines_list(dest);
     dest->url_template = url_template;
+    dest->cenc_pssh = cenc_pssh;
+    dest->cenc_kid = cenc_kid;
+    dest->cenc_decryption_key = cenc_decryption_key;
+    dest->cenc_decryption_keys = cenc_decryption_keys;
     dest->init_section = init;
     dest->fragments    = fragments;
     dest->n_fragments  = n_fragments;
@@ -2552,6 +2572,10 @@ static int load_part(DASHContext *c, struct representation *dest, const struct r
 
 fail:
     av_free(url_template);
+    av_free(cenc_pssh);
+    av_free(cenc_kid);
+    av_free(cenc_decryption_key);
+    av_free(cenc_decryption_keys);
     free_fragment(&init);
     for (i = 0; i < n_fragments; i++)
         free_fragment(&fragments[i]);
@@ -2581,10 +2605,6 @@ static struct representation *clone_rep(DASHContext *c, const struct representat
     DUP_STR(match_lang, src->lang);
     DUP_STR(dependencyid, src->dependencyid);
     DUP_STR(codecs, src->codecs);
-    DUP_STR(cenc_decryption_key, src->cenc_decryption_key);
-    DUP_STR(cenc_decryption_keys, src->cenc_decryption_keys);
-    DUP_STR(cenc_pssh, src->cenc_pssh);
-    DUP_STR(cenc_kid, src->cenc_kid);
 #undef DUP_STR
     if (load_part(c, rep, src) < 0)
         goto fail;

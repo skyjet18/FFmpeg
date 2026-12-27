@@ -264,6 +264,79 @@ def check_cenc_key_request(ffmpeg, top):
             assert sorted(kid for kid, _, _ in requests) == sorted([kid_a, kid_b]), requests
         print("PASS DASH manifest key URL: relative, absolute, and redirected manifest URLs")
 
+        # Single-file periods like a clear intro followed by encrypted
+        # content. Zero tenc KIDs make the MPD default_KID observable too.
+        period_kids = [kid_a, kid_b, "0" * 32]
+        period_boxes = [wv_box, pr_box, b""]
+        periods_mpd = ET.Element(f"{{{ns['d']}}}MPD", type="static",
+                                 mediaPresentationDuration="PT16S", minBufferTime="PT1S")
+        ET.SubElement(periods_mpd, f"{{{ns['d']}}}cenc_decryption_key_url").text = key_url
+        for index, name in enumerate(("clear-a", "a", "b", "c")):
+            period = ET.SubElement(periods_mpd, f"{{{ns['d']}}}Period",
+                                   id=str(index), start=f"PT{4 * index}S", duration="PT4S")
+            adaptation = ET.SubElement(period, f"{{{ns['d']}}}AdaptationSet",
+                                       contentType="audio")
+            representation = ET.SubElement(adaptation, f"{{{ns['d']}}}Representation",
+                                           id="audio", mimeType="audio/mp4", codecs="mp4a.40.2",
+                                           bandwidth="64000", audioSamplingRate="48000")
+            ET.SubElement(representation, f"{{{ns['d']}}}BaseURL").text = f"period-{index}.mp4"
+            if not index:
+                data = clear["a"].read_bytes()
+            else:
+                directory = root / name
+                data = bytearray((directory / "init.m4s").read_bytes())
+                tenc = [match.start() for match in re.finditer(b"tenc", data)]
+                assert len(tenc) == 1 and b"pssh" not in data, tenc
+                data[tenc[0] + 12:tenc[0] + 28] = bytes(16)
+                data += b"".join(segment.read_bytes() for segment in sorted(directory.glob("seg-*.m4s")))
+                if index < 3:
+                    kid = period_kids[index - 1]
+                    protection = ET.SubElement(adaptation, f"{{{ns['d']}}}ContentProtection",
+                                               schemeIdUri="urn:mpeg:dash:mp4protection:2011",
+                                               value="cenc")
+                    protection.set(f"{{{ns['cenc']}}}default_KID",
+                                   f"{kid[:8]}-{kid[8:12]}-{kid[12:16]}-{kid[16:20]}-{kid[20:]}")
+                    protection = ET.SubElement(adaptation, f"{{{ns['d']}}}ContentProtection",
+                                               schemeIdUri=f"urn:uuid:{widevine if index == 1 else playready}")
+                    ET.SubElement(protection, f"{{{ns['cenc']}}}pssh").text = (
+                        base64.b64encode(period_boxes[index - 1]).decode())
+            (root / f"period-{index}.mp4").write_bytes(data)
+        (root / "periods.mpd").write_bytes(ET.tostring(periods_mpd))
+        answers["0" * 32] = key_a.encode()
+        code, streams, log = read("-i", base + "/periods.mpd")
+        assert code == 0 and len(streams) == 1, log
+        assert requests == [(kid, "audio", box) for kid, box in zip(period_kids, period_boxes)], (requests, log)
+        packets = streams[0]
+        assert set(packets) <= set(reference["a"] + reference["b"]), log
+        assert len(packets) >= 2 * (len(reference["a"]) + len(reference["b"])) - 8, log
+        print("PASS DASH periods: clear-to-encrypted, PSSH/default KID replacement and clearing")
+
+        code, streams, log = read("-ss", "4", "-i", base + "/periods.mpd", "-t", "2")
+        assert code == 0 and len(streams) == 1 and streams[0], log
+        assert set(streams[0]) <= set(reference["a"]), log
+        assert requests == [(kid_a, "audio", wv_box)], (requests, log)
+        print("PASS DASH periods: fresh-process seek receives the target period's PSSH and default KID")
+
+        keyed_periods = ET.fromstring(ET.tostring(periods_mpd))
+        keyed_periods.remove(keyed_periods.find("d:cenc_decryption_key_url", ns))
+        keyed_reps = keyed_periods.findall(".//d:Representation", ns)
+        keyed_reps[1].set("cenc_decryption_key", key_a)
+        keyed_reps[2].set("cenc_decryption_keys", f"{'0' * 32}={key_b}")
+        (root / "keyed-periods.mpd").write_bytes(ET.tostring(keyed_periods))
+        code, streams, log = read("-cenc_decryption_key", key_a, "-i", base + "/keyed-periods.mpd")
+        assert code == 0 and len(streams) == 1 and not requests, (requests, log)
+        assert set(streams[0]) <= set(reference["a"] + reference["b"]), log
+        assert len(streams[0]) >= len(packets) - 2, log
+
+        keyed_reps[2].attrib.pop("cenc_decryption_keys")
+        keyed_reps[3].set("cenc_decryption_key", key_a)
+        (root / "keyed-periods.mpd").write_bytes(ET.tostring(keyed_periods))
+        code, streams, log = read("-cenc_decryption_key", key_b, "-i", base + "/keyed-periods.mpd")
+        assert code == 0 and len(streams) == 1 and not requests, (requests, log)
+        assert set(streams[0]) <= set(reference["a"] + reference["b"]), log
+        assert len(streams[0]) >= len(packets) - 2, log
+        print("PASS DASH periods: per-period keys/key maps and global key fallback")
+
         # a KID without a key: a clear error; its packets come encrypted with
         # their encryption info, the other streams play on. A refused request
         # or an answer that is not a key is final (one request); a 404 is
