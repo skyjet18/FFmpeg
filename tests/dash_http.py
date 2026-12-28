@@ -269,6 +269,7 @@ def check_cenc_key_request(ffmpeg, top):
         period_kids = [kid_a, kid_b, "0" * 32]
         period_boxes = [wv_box, pr_box, b""]
         periods_mpd = ET.Element(f"{{{ns['d']}}}MPD", type="static",
+                                 profiles="urn:mpeg:dash:profile:isoff-on-demand:2011",
                                  mediaPresentationDuration="PT16S", minBufferTime="PT1S")
         ET.SubElement(periods_mpd, f"{{{ns['d']}}}cenc_decryption_key_url").text = key_url
         for index, name in enumerate(("clear-a", "a", "b", "c")):
