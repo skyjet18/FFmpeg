@@ -21,6 +21,7 @@
  */
 #include <libxml/parser.h>
 #include <time.h>
+#include "libavcodec/avcodec.h"
 #include "libavutil/avassert.h"
 #include "libavutil/bprint.h"
 #include "libavutil/mem.h"
@@ -29,6 +30,7 @@
 #include "libavutil/parseutils.h"
 #include "libavutil/uuid.h"
 #include "internal.h"
+#include "isom.h"
 #include "avio_internal.h"
 #include "dash.h"
 #include "demux.h"
@@ -92,11 +94,15 @@ struct representation {
 
     char *id;
     char *lang;
+    char *role;
     int bandwidth;
     char *dependencyid;
     char *codecs;
     AVRational framerate;
+    int width, height, sample_rate, channels;
+    int track_rank;
     AVStream **assoc_stream; /* demuxer streams associated with this representation */
+    AVCodecParameters **inner_codecpar;
     int nb_assoc_stream;
 
     int n_fragments;
@@ -122,8 +128,9 @@ struct representation {
      * AV_TIME_BASE); the packets are shifted by the difference */
     int64_t part_offset;
     int64_t ts_base;
-    char *match_id;   /* id and language for finding the representation in */
-    char *match_lang; /* another Period (rep->id and rep->lang move to the stream) */
+    char *match_id;   /* stable identity used to find another Period */
+    char *match_lang;
+    char *match_role;
 
     int64_t cur_seq_no;
     int64_t cur_seg_offset;
@@ -142,6 +149,7 @@ struct representation {
     int inactive;        /* closed because its streams are discarded or ended */
     int ended;           /* read to its end and closed: stays closed until a seek,
                           * or until the caller discards and selects it again */
+    int unavailable;     /* the seek target Period has no matching track */
     int drop_pending;    /* switched in: drop the packets before drop_target */
     int64_t drop_target; /* in 90 kHz ticks, on the timeline of the returned packets */
     int is_restart_needed;
@@ -169,6 +177,7 @@ struct representation {
 struct period {
     int64_t start;    /* ms */
     int64_t duration; /* ms, -1 while it is open */
+    int mapped[3];    /* representation-to-logical-track ranks per media type */
     int n_videos;
     struct representation **videos;
     int n_audios;
@@ -265,6 +274,12 @@ typedef struct DASHContext {
     char *url_add_query;
     /* Option: add the query of the manifest url to the url of every segment */
     int inherit_manifest_query;
+    int64_t catalog_period_start;
+    int64_t catalog_generation;
+    int catalog_dirty;
+    AVPacket *pending_packet;
+    struct representation *pending_rep;
+    AVRational pending_time_base;
 } DASHContext;
 
 static int ishttp(const char *url)
@@ -516,14 +531,19 @@ static void free_representation(struct representation *pls)
         avformat_close_input(&pls->ctx);
     }
 
+    for (int i = 0; i < pls->nb_assoc_stream; i++)
+        avcodec_parameters_free(&pls->inner_codecpar[i]);
+    av_freep(&pls->inner_codecpar);
     av_freep(&pls->assoc_stream);
     av_freep(&pls->url_template);
     av_freep(&pls->lang);
+    av_freep(&pls->role);
     av_freep(&pls->dependencyid);
     av_freep(&pls->codecs);
     av_freep(&pls->id);
     av_freep(&pls->match_id);
     av_freep(&pls->match_lang);
+    av_freep(&pls->match_role);
     av_freep(&pls->cenc_decryption_key);
     av_freep(&pls->cenc_decryption_keys);
     av_freep(&pls->cenc_pssh);
@@ -1109,12 +1129,8 @@ static int resolve_content_path(AVFormatContext *s, const char *url, int *max_ur
     char *root_url = NULL;
     char *text = NULL;
     char *tmp = NULL;
-    int isRootHttp = 0;
-    char token ='/';
-    int start =  0;
     int rootId = 0;
     int updated = 0;
-    int size = 0;
     int i;
     int tmp_max_url_size = 0;
     uint64_t url_len = strlen(url);
@@ -1186,37 +1202,17 @@ static int resolve_content_path(AVFormatContext *s, const char *url, int *max_ur
         updated = 1;
     }
 
-    size = strlen(root_url);
-    isRootHttp = ishttp(root_url);
-
-    if (size > 0 && root_url[size - 1] != token) {
-        av_strlcat(root_url, "/", size + 2);
-    }
-
-    for (i = 0; i < n_baseurl_nodes; ++i) {
-        if (i == rootId) {
-            continue;
-        }
+    if (path != root_url)
+        av_strlcpy(path, root_url, tmp_max_url_size + 2);
+    for (i = rootId + 1; i < n_baseurl_nodes; ++i) {
         text = xmlNodeGetContent(baseurl_nodes[i]);
-        if (text && !av_strstart(text, "/", NULL)) {
-            memset(tmp_str, 0, strlen(tmp_str));
-            if (!ishttp(text) && isRootHttp) {
-                av_strlcpy(tmp_str, root_url, tmp_max_url_size + 2);
-            }
-            start = (text[0] == token);
-            if (start && av_stristr(tmp_str, text)) {
-                char *p = tmp_str;
-                if (!av_strncasecmp(tmp_str, "http://", 7)) {
-                    p += 7;
-                } else if (!av_strncasecmp(tmp_str, "https://", 8)) {
-                    p += 8;
-                }
-                p = strchr(p, '/');
-                memset(p + 1, 0, strlen(p));
-            }
-            av_strlcat(tmp_str, text + start, tmp_max_url_size + 2);
+        if (text) {
+            xmlChar *escaped;
+            updated = ff_make_absolute_url(tmp_str, tmp_max_url_size + 2, path, text);
             xmlFree(text);
-            xmlChar* escaped = xmlEncodeSpecialChars(NULL, tmp_str);
+            if (updated < 0)
+                goto end;
+            escaped = xmlEncodeSpecialChars(NULL, tmp_str);
             if (!escaped) {
                 updated = AVERROR(ENOMEM);
                 goto end;
@@ -1224,8 +1220,7 @@ static int resolve_content_path(AVFormatContext *s, const char *url, int *max_ur
             xmlNodeSetContent(baseurl_nodes[i], escaped);
             updated = 1;
             xmlFree(escaped);
-        } else {
-            xmlFree(text);
+            av_strlcpy(path, tmp_str, tmp_max_url_size + 2);
         }
     }
 
@@ -1276,6 +1271,25 @@ end:
         } \
     }
 
+static void parse_presentation_timeoffset(AVFormatContext *s, struct representation *rep,
+                                          xmlNodePtr *nodes, int count)
+{
+    char *val = get_val_from_nodes_tab(nodes, count, "presentationTimeOffset");
+
+    if (val) {
+        int64_t offset = strtoll(val, NULL, 10);
+        if (offset < 0) {
+            av_log(s, AV_LOG_WARNING, "presentationTimeOffset invalid, autochanged to 0.\n");
+            offset = 0;
+        }
+        rep->presentation_timeoffset = offset;
+        if (offset && !rep->fragment_timescale)
+            rep->fragment_timescale = 1;
+        av_log(s, AV_LOG_TRACE, "rep->presentation_timeoffset = [%"PRId64"]\n", offset);
+        xmlFree(val);
+    }
+}
+
 
 static int parse_manifest_representation(AVFormatContext *s, const char *url,
                                          xmlNodePtr node,
@@ -1303,9 +1317,9 @@ static int parse_manifest_representation(AVFormatContext *s, const char *url,
     char *val = NULL;
     xmlNodePtr baseurl_nodes[4];
     xmlNodePtr representation_node = node;
-    char *rep_bandwidth_val;
-    char *rep_codecs_val;
-    char *rep_dependencyid_val;
+    char *rep_bandwidth_val = NULL;
+    char *rep_codecs_val = NULL;
+    char *rep_dependencyid_val = NULL;
     enum AVMediaType type = AVMEDIA_TYPE_UNKNOWN;
 
     // try get information from representation
@@ -1337,6 +1351,16 @@ static int parse_manifest_representation(AVFormatContext *s, const char *url,
     }
 
     rep->parent = s;
+    {
+        xmlNodePtr role = find_child_node_by_name(adaptionset_node, "Role");
+        char *value = role ? xmlGetProp(role, "value") : NULL;
+        if (value) {
+            rep->role = av_strdup(value);
+            xmlFree(value);
+            if (!rep->role)
+                goto enomem;
+        }
+    }
     rep->period_start = c->cur_period_start;
     rep->period_duration = c->cur_period_duration;
     rep->type = type;
@@ -1452,19 +1476,8 @@ static int parse_manifest_representation(AVFormatContext *s, const char *url,
                                                 rep_bandwidth_val, val);
             xmlFree(val);
         }
-        val = get_val_from_nodes_tab(fragment_templates_tab, 4, "presentationTimeOffset");
-        if (val) {
-            int64_t presentation_timeoffset = (int64_t) strtoll(val, NULL, 10);
-            if (presentation_timeoffset < 0) {
-                av_log(s, AV_LOG_WARNING, "presentationTimeOffset invalid, autochanged to 0.\n");
-                presentation_timeoffset = 0;
-            }
-            rep->presentation_timeoffset = presentation_timeoffset;
-            av_log(s, AV_LOG_TRACE, "rep->presentation_timeoffset = [%"PRId64"]\n", rep->presentation_timeoffset);
-            xmlFree(val);
-        }
-
         SET_REPRESENTATION_SEQUENCE_BASE_INFO(fragment_templates_tab, 4);
+        parse_presentation_timeoffset(s, rep, fragment_templates_tab, 4);
         if (adaptionset_supplementalproperty_node) {
             char *scheme_id_uri = xmlGetProp(adaptionset_supplementalproperty_node, "schemeIdUri");
             if (scheme_id_uri) {
@@ -1500,6 +1513,13 @@ static int parse_manifest_representation(AVFormatContext *s, const char *url,
             }
         }
     } else if (representation_baseurl_node && !representation_segmentlist_node) {
+        xmlNodePtr bases[] = {
+            find_child_node_by_name(representation_node, "SegmentBase"),
+            find_child_node_by_name(adaptionset_node, "SegmentBase"),
+            find_child_node_by_name(adaptionset_node->parent, "SegmentBase"),
+        };
+        SET_REPRESENTATION_SEQUENCE_BASE_INFO(bases, FF_ARRAY_ELEMS(bases));
+        parse_presentation_timeoffset(s, rep, bases, FF_ARRAY_ELEMS(bases));
         seg = av_mallocz(sizeof(struct fragment));
         if (!seg)
             goto enomem;
@@ -1523,6 +1543,7 @@ static int parse_manifest_representation(AVFormatContext *s, const char *url,
         segmentlists_tab[2] = period_segmentlist_node;
 
         SET_REPRESENTATION_SEQUENCE_BASE_INFO(segmentlists_tab, 3)
+        parse_presentation_timeoffset(s, rep, segmentlists_tab, 3);
         fragmenturl_node = xmlFirstElementChild(representation_segmentlist_node);
         while (fragmenturl_node) {
             ret = parse_manifest_segmenturlnode(s, rep, fragmenturl_node,
@@ -1578,9 +1599,40 @@ static int parse_manifest_representation(AVFormatContext *s, const char *url,
             goto enomem;
         }
     }
+    {
+        xmlNodePtr nodes[] = { representation_node, adaptionset_node };
+        xmlNodePtr channel_node = find_child_node_by_name(representation_node, "AudioChannelConfiguration");
+        char *end;
+        if (!channel_node)
+            channel_node = find_child_node_by_name(adaptionset_node, "AudioChannelConfiguration");
+        val = get_val_from_nodes_tab(nodes, 2, "width");
+        if (val) {
+            rep->width = FFMAX(atoi(val), 0);
+            xmlFree(val);
+        }
+        val = get_val_from_nodes_tab(nodes, 2, "height");
+        if (val) {
+            rep->height = FFMAX(atoi(val), 0);
+            xmlFree(val);
+        }
+        val = get_val_from_nodes_tab(nodes, 2, "audioSamplingRate");
+        if (val) {
+            rep->sample_rate = FFMAX(atoi(val), 0);
+            xmlFree(val);
+        }
+        val = channel_node ? xmlGetProp(channel_node, "value") : NULL;
+        if (val) {
+            long channels = strtol(val, &end, 10);
+            if (!*end && channels > 0 && channels <= 64)
+                rep->channels = channels;
+            xmlFree(val);
+        }
+    }
     rep->framerate = av_make_q(0, 0);
     if (type == AVMEDIA_TYPE_VIDEO) {
         char *rep_framerate_val = xmlGetProp(representation_node, "frameRate");
+        if (!rep_framerate_val)
+            rep_framerate_val = xmlGetProp(adaptionset_node, "frameRate");
         if (rep_framerate_val) {
             ret = av_parse_video_rate(&rep->framerate, rep_framerate_val);
             if (ret < 0)
@@ -2418,34 +2470,184 @@ static int64_t rep_part_offset(const struct representation *pls)
     return av_sat_sub64(pls->period_start * 1000, pto);
 }
 
-/* The representation of Period p for pls: the one with the same id, else
- * the one with the same language and the nearest bandwidth, else the one
- * with the nearest bandwidth. */
-static struct representation *match_rep(const struct period *p, const struct representation *pls)
+/* IDs may be reused by an unrelated audio or subtitle language. */
+static int matches_track(const struct representation *a, const struct representation *b)
 {
-    struct representation **reps = NULL, *best = NULL;
-    int n = 0;
+    if (a->type == AVMEDIA_TYPE_VIDEO)
+        return 1;
+    if (!!a->match_lang != !!b->lang ||
+        (a->match_lang && av_strcasecmp(a->match_lang, b->lang)))
+        return 0;
+    if (!!a->match_role != !!b->role ||
+        (a->match_role && av_strcasecmp(a->match_role, b->role)))
+        return 0;
+    return 1;
+}
 
-    switch (pls->type) {
-    case AVMEDIA_TYPE_VIDEO:    reps = p->videos;    n = p->n_videos;    break;
-    case AVMEDIA_TYPE_AUDIO:    reps = p->audios;    n = p->n_audios;    break;
-    case AVMEDIA_TYPE_SUBTITLE: reps = p->subtitles; n = p->n_subtitles; break;
-    default: return NULL;
+static int same_identity(const struct representation *a, const struct representation *b)
+{
+    if (a->type != b->type)
+        return 0;
+    if (a->type == AVMEDIA_TYPE_VIDEO)
+        return 1;
+    return !!a->lang == !!b->lang &&
+           (!a->lang || !av_strcasecmp(a->lang, b->lang)) &&
+           !!a->role == !!b->role &&
+           (!a->role || !av_strcasecmp(a->role, b->role));
+}
+
+static int representation_rank(struct representation **reps, int n, int index)
+{
+    int rank = 0;
+    for (int i = 0; i < n; i++) {
+        if (same_identity(reps[index], reps[i]) &&
+            (reps[i]->bandwidth < reps[index]->bandwidth ||
+             (reps[i]->bandwidth == reps[index]->bandwidth && i < index)))
+            rank++;
     }
+    return rank;
+}
+
+static enum AVCodecID manifest_codec_id(const struct representation *rep);
+
+static enum AVCodecID representation_codec_id(const struct representation *rep)
+{
+    enum AVCodecID id = manifest_codec_id(rep);
+    if (id == AV_CODEC_ID_NONE && rep->nb_assoc_stream && rep->assoc_stream[0])
+        id = rep->assoc_stream[0]->codecpar->codec_id;
+    return id;
+}
+
+static int same_string(const char *a, const char *b)
+{
+    return (!a && !b) || (a && b && !strcmp(a, b));
+}
+
+static void period_representations(struct period *p, enum AVMediaType type,
+                                   struct representation ***reps, int *n, int *slot)
+{
+    switch (type) {
+    case AVMEDIA_TYPE_VIDEO:    *reps = p->videos;    *n = p->n_videos;    *slot = 0; break;
+    case AVMEDIA_TYPE_AUDIO:    *reps = p->audios;    *n = p->n_audios;    *slot = 1; break;
+    case AVMEDIA_TYPE_SUBTITLE: *reps = p->subtitles; *n = p->n_subtitles; *slot = 2; break;
+    default: *reps = NULL; *n = 0; *slot = -1; break;
+    }
+}
+
+/* Bind all tracks together so codec preference cannot map two tracks to one
+ * representation. Keep the binding for the Period even as readers advance. */
+static void map_period_tracks(struct period *p, struct period *old,
+                              enum AVMediaType type,
+                              struct representation **tracks, int n_tracks)
+{
+    struct representation **reps, **old_reps = NULL;
+    int n, slot, old_n = 0, old_slot = -1;
+
+    period_representations(p, type, &reps, &n, &slot);
+    if (slot < 0 || p->mapped[slot])
+        return;
+    if (old)
+        period_representations(old, type, &old_reps, &old_n, &old_slot);
     for (int i = 0; i < n; i++)
-        if (pls->match_id && reps[i]->id && !strcmp(pls->match_id, reps[i]->id))
-            return reps[i];
-    for (int pass = 0; pass < 2 && !best; pass++) {
+        reps[i]->track_rank = -1;
+
+    /* Preserve bindings for unchanged representations across live refreshes. */
+    if (old && old_slot >= 0 && old->mapped[old_slot]) {
         for (int i = 0; i < n; i++) {
-            if (!pass && (!pls->match_lang || !reps[i]->lang ||
-                          av_strcasecmp(pls->match_lang, reps[i]->lang)))
-                continue;
-            if (!best || FFABS((int64_t)reps[i]->bandwidth - pls->bandwidth) <
-                         FFABS((int64_t)best->bandwidth - pls->bandwidth))
-                best = reps[i];
+            for (int j = 0; j < old_n; j++) {
+                int used = 0;
+                if (!same_identity(reps[i], old_reps[j]) ||
+                    reps[i]->bandwidth != old_reps[j]->bandwidth ||
+                    !same_string(reps[i]->id, old_reps[j]->id) ||
+                    !same_string(reps[i]->codecs, old_reps[j]->codecs))
+                    continue;
+                for (int k = 0; k < i; k++)
+                    if (same_identity(reps[i], reps[k]) &&
+                        reps[k]->track_rank == old_reps[j]->track_rank)
+                        used = 1;
+                if (!used) {
+                    reps[i]->track_rank = old_reps[j]->track_rank;
+                    break;
+                }
+            }
         }
     }
-    return best;
+
+    /* Reserve compatible codecs first; only then pair the remaining tracks. */
+    for (int compatible = 1; compatible >= 0; compatible--) {
+        for (int i = 0; i < n_tracks; i++) {
+            struct representation *track = tracks[i];
+            enum AVCodecID codec = representation_codec_id(track);
+            int best = -1, already_mapped = 0;
+            int64_t best_delta = INT64_MAX;
+            for (int j = 0; j < n; j++)
+                if (matches_track(track, reps[j]) &&
+                    reps[j]->track_rank == track->track_rank)
+                    already_mapped = 1;
+            if (already_mapped)
+                continue;
+            for (int j = 0; j < n; j++) {
+                int64_t delta;
+                if (reps[j]->track_rank >= 0 || !matches_track(track, reps[j]))
+                    continue;
+                if (compatible && (codec == AV_CODEC_ID_NONE ||
+                                   codec != representation_codec_id(reps[j])))
+                    continue;
+                delta = FFABS((int64_t)track->bandwidth - reps[j]->bandwidth);
+                if (delta < best_delta) {
+                    best = j;
+                    best_delta = delta;
+                }
+            }
+            if (best >= 0)
+                reps[best]->track_rank = track->track_rank;
+        }
+    }
+    for (int i = 0; i < n; i++) {
+        int rank = 0, used;
+        if (reps[i]->track_rank >= 0)
+            continue;
+        do {
+            used = 0;
+            for (int j = 0; j < n_tracks; j++)
+                if (matches_track(tracks[j], reps[i]) && tracks[j]->track_rank == rank)
+                    used = 1;
+            for (int j = 0; j < n; j++)
+                if (same_identity(reps[i], reps[j]) && reps[j]->track_rank == rank)
+                    used = 1;
+            if (used)
+                rank++;
+        } while (used);
+        reps[i]->track_rank = rank;
+    }
+    p->mapped[slot] = 1;
+}
+
+static struct representation *match_rep(struct period *p, const struct representation *pls,
+                                        struct representation **tracks, int n_tracks)
+{
+    struct representation **reps = NULL;
+    int n = 0, slot;
+
+    period_representations(p, pls->type, &reps, &n, &slot);
+    map_period_tracks(p, NULL, pls->type, tracks, n_tracks);
+    for (int i = 0; i < n; i++) {
+        if (matches_track(pls, reps[i]) &&
+            reps[i]->track_rank == pls->track_rank)
+            return reps[i];
+    }
+    return NULL;
+}
+
+static struct representation *match_context_rep(DASHContext *c, struct period *p,
+                                                const struct representation *pls)
+{
+    switch (pls->type) {
+    case AVMEDIA_TYPE_VIDEO:    return match_rep(p, pls, c->videos, c->n_videos);
+    case AVMEDIA_TYPE_AUDIO:    return match_rep(p, pls, c->audios, c->n_audios);
+    case AVMEDIA_TYPE_SUBTITLE: return match_rep(p, pls, c->subtitles, c->n_subtitles);
+    default: return NULL;
+    }
 }
 
 static struct period *period_at(DASHContext *c, int64_t start)
@@ -2460,21 +2662,16 @@ static struct period *period_at(DASHContext *c, int64_t start)
 static struct representation *next_part_rep(DASHContext *c, const struct representation *pls)
 {
     struct period *next = NULL;
-    struct representation *rep = NULL;
 
     if (!c->multi_period)
         return NULL;
     for (int i = 0; i < c->n_period_list; i++) {
         struct period *p = c->period_list[i];
-        struct representation *r;
         if (p->start <= pls->period_start || (next && p->start >= next->start))
             continue;
-        if ((r = match_rep(p, pls))) {
-            next = p;
-            rep = r;
-        }
+        next = p;
     }
-    return rep;
+    return next ? match_context_rep(c, next, pls) : NULL;
 }
 
 static struct fragment *dup_fragment(const struct fragment *src)
@@ -2493,6 +2690,7 @@ static struct fragment *dup_fragment(const struct fragment *src)
 static int load_part(DASHContext *c, struct representation *dest, const struct representation *src)
 {
     char *url_template = NULL;
+    char *id = NULL, *lang = NULL, *role = NULL, *codecs = NULL;
     char *cenc_pssh = NULL, *cenc_kid = NULL;
     char *cenc_decryption_key = NULL, *cenc_decryption_keys = NULL;
     struct fragment *init = NULL, **fragments = NULL;
@@ -2500,6 +2698,14 @@ static int load_part(DASHContext *c, struct representation *dest, const struct r
     int n_fragments = 0, n_timelines = 0, same_init, i;
 
     if (src->url_template && !(url_template = av_strdup(src->url_template)))
+        goto fail;
+    if (src->id && !(id = av_strdup(src->id)))
+        goto fail;
+    if (src->lang && !(lang = av_strdup(src->lang)))
+        goto fail;
+    if (src->role && !(role = av_strdup(src->role)))
+        goto fail;
+    if (src->codecs && !(codecs = av_strdup(src->codecs)))
         goto fail;
     if (src->cenc_pssh && !(cenc_pssh = av_strdup(src->cenc_pssh)))
         goto fail;
@@ -2534,6 +2740,10 @@ static int load_part(DASHContext *c, struct representation *dest, const struct r
                            dest->init_section->url_offset == init->url_offset &&
                            dest->init_section->size == init->size));
     av_freep(&dest->url_template);
+    av_freep(&dest->id);
+    av_freep(&dest->lang);
+    av_freep(&dest->role);
+    av_freep(&dest->codecs);
     av_freep(&dest->cenc_pssh);
     av_freep(&dest->cenc_kid);
     av_freep(&dest->cenc_decryption_key);
@@ -2542,6 +2752,16 @@ static int load_part(DASHContext *c, struct representation *dest, const struct r
     free_fragment_list(dest);
     free_timelines_list(dest);
     dest->url_template = url_template;
+    dest->id = id;
+    dest->lang = lang;
+    dest->role = role;
+    dest->codecs = codecs;
+    dest->bandwidth = src->bandwidth;
+    dest->framerate = src->framerate;
+    dest->width = src->width;
+    dest->height = src->height;
+    dest->sample_rate = src->sample_rate;
+    dest->channels = src->channels;
     dest->cenc_pssh = cenc_pssh;
     dest->cenc_kid = cenc_kid;
     dest->cenc_decryption_key = cenc_decryption_key;
@@ -2572,6 +2792,10 @@ static int load_part(DASHContext *c, struct representation *dest, const struct r
 
 fail:
     av_free(url_template);
+    av_free(id);
+    av_free(lang);
+    av_free(role);
+    av_free(codecs);
     av_free(cenc_pssh);
     av_free(cenc_kid);
     av_free(cenc_decryption_key);
@@ -2601,8 +2825,10 @@ static struct representation *clone_rep(DASHContext *c, const struct representat
 #define DUP_STR(dst, s) if ((s) && !(rep->dst = av_strdup(s))) goto fail
     DUP_STR(id, src->id);
     DUP_STR(lang, src->lang);
+    DUP_STR(role, src->role);
     DUP_STR(match_id, src->id);
     DUP_STR(match_lang, src->lang);
+    DUP_STR(match_role, src->role);
     DUP_STR(dependencyid, src->dependencyid);
     DUP_STR(codecs, src->codecs);
 #undef DUP_STR
@@ -2733,7 +2959,7 @@ static void update_parts(DASHContext *c, struct representation **reps, int n)
         struct representation *rep = reps[i], *src;
         struct period *p = period_at(c, rep->period_start);
 
-        if (!p || !(src = match_rep(p, rep)))
+        if (!p || !(src = match_rep(p, rep, reps, n)))
             continue; /* its Period has left the manifest: it reads on to its end */
         rep->period_duration = p->duration;
         if (rep->n_timelines && src->n_timelines && rep->fragment_timescale > 0) {
@@ -2744,6 +2970,22 @@ static void update_parts(DASHContext *c, struct representation **reps, int n)
             move_segments(src, rep, c);
         }
     }
+}
+
+static int single_catalog_changed(struct representation **old, int n_old,
+                                  struct representation **neu, int n_new)
+{
+    if (n_old != n_new)
+        return 1;
+    for (int i = 0; i < n_old; i++)
+        if (!same_identity(old[i], neu[i]) ||
+            old[i]->bandwidth != neu[i]->bandwidth ||
+            !!old[i]->id != !!neu[i]->id ||
+            (old[i]->id && strcmp(old[i]->id, neu[i]->id)) ||
+            !!old[i]->codecs != !!neu[i]->codecs ||
+            (old[i]->codecs && strcmp(old[i]->codecs, neu[i]->codecs)))
+            return 1;
+    return 0;
 }
 
 static int refresh_manifest(AVFormatContext *s)
@@ -2791,9 +3033,49 @@ static int refresh_manifest(AVFormatContext *s)
     if (ret)
         goto finish;
 
+    if (!c->multi_period &&
+        (single_catalog_changed(videos, n_videos, c->videos, c->n_videos) ||
+         single_catalog_changed(audios, n_audios, c->audios, c->n_audios) ||
+         single_catalog_changed(subtitles, n_subtitles, c->subtitles, c->n_subtitles))) {
+        struct period *p = av_mallocz(sizeof(*p));
+        if (!p) {
+            ret = AVERROR(ENOMEM);
+            goto finish;
+        }
+        p->start = c->cur_period_start;
+        p->duration = c->cur_period_duration;
+        p->videos = c->videos; p->n_videos = c->n_videos;
+        p->audios = c->audios; p->n_audios = c->n_audios;
+        p->subtitles = c->subtitles; p->n_subtitles = c->n_subtitles;
+        c->videos = c->audios = c->subtitles = NULL;
+        c->n_videos = c->n_audios = c->n_subtitles = 0;
+        ret = av_dynarray_add_nofree(&c->period_list, &c->n_period_list, p);
+        if (ret < 0) {
+            free_period(p);
+            goto finish;
+        }
+        c->multi_period = 1;
+    }
+
     if (c->multi_period) {
         /* several Periods (now or before): the new manifest is in
          * c->period_list, the representations that are read stay */
+        for (i = 0; i < c->n_period_list; i++) {
+            struct period *p = c->period_list[i], *old = NULL;
+            for (int j = 0; j < n_period_list; j++)
+                if (period_list[j]->start == p->start) {
+                    old = period_list[j];
+                    break;
+                }
+            if (old) {
+                if (old->mapped[0])
+                    map_period_tracks(p, old, AVMEDIA_TYPE_VIDEO, videos, n_videos);
+                if (old->mapped[1])
+                    map_period_tracks(p, old, AVMEDIA_TYPE_AUDIO, audios, n_audios);
+                if (old->mapped[2])
+                    map_period_tracks(p, old, AVMEDIA_TYPE_SUBTITLE, subtitles, n_subtitles);
+            }
+        }
         update_parts(c, videos, n_videos);
         update_parts(c, audios, n_audios);
         update_parts(c, subtitles, n_subtitles);
@@ -2920,6 +3202,8 @@ finish:
     c->audios = audios;
     c->n_videos = n_videos;
     c->videos = videos;
+    if (!ret && c->multi_period)
+        c->catalog_dirty = 1;
     return ret;
 }
 
@@ -3439,9 +3723,12 @@ static void close_demux_for_component(struct representation *pls)
     avformat_close_input(&pls->ctx);
 }
 
-static int reopen_demux_for_component(AVFormatContext *s, struct representation *pls)
+static int reopen_demux_for_component(AVFormatContext *s, struct representation *pls,
+                                      int continuing)
 {
     DASHContext *c = s->priv_data;
+    int64_t previous_period = pls->period_start;
+    int reused_init = !!pls->init_sec_buf;
     const AVInputFormat *in_fmt = NULL;
     AVDictionary  *in_fmt_opts = NULL;
     uint8_t *avio_ctx_buffer  = NULL;
@@ -3474,7 +3761,8 @@ static int reopen_demux_for_component(AVFormatContext *s, struct representation 
 
     /* a SegmentTemplate with a duration has neither timelines nor fragments,
      * but many segments: only a single file is seekable */
-    if(pls->type == AVMEDIA_TYPE_SUBTITLE || pls->n_timelines || pls->n_fragments > 1 || pls->url_template || c->is_live)
+    if(pls->type == AVMEDIA_TYPE_SUBTITLE || pls->init_section || pls->n_timelines ||
+       pls->n_fragments > 1 || pls->url_template || c->is_live)
     {
         pls->pb.pub.seekable = 0;
     }
@@ -3545,6 +3833,16 @@ static int reopen_demux_for_component(AVFormatContext *s, struct representation 
     av_dict_free(&in_fmt_opts);
     if (ret < 0)
         goto fail;
+    /* Reopening the same AAC initialization section must not reapply its
+     * encoder delay at every subsequent media segment. */
+    if (continuing && reused_init && pls->init_section && previous_period == pls->period_start) {
+        for (i = 0; i < pls->ctx->nb_streams; i++) {
+            AVStream *st = pls->ctx->streams[i];
+            if (st->codecpar->codec_type == AVMEDIA_TYPE_AUDIO &&
+                st->codecpar->codec_id == AV_CODEC_ID_AAC)
+                ffstream(st)->skip_samples = 0;
+        }
+    }
     if (pls->n_fragments) {
 #if FF_API_R_FRAME_RATE
         if (pls->framerate.den) {
@@ -3561,6 +3859,47 @@ fail:
     return ret;
 }
 
+static int reliable_inner_rate(AVRational rate, AVRational time_base)
+{
+    return rate.num > 0 && rate.den > 0 &&
+           (time_base.num <= 0 || time_base.den <= 0 ||
+            av_cmp_q(rate, av_inv_q(time_base)));
+}
+
+static void sync_stream_frame_rate(const struct representation *pls, AVStream *st,
+                                   const AVStream *ist, int initial, int period_changed)
+{
+    if (st->codecpar->codec_type != AVMEDIA_TYPE_VIDEO)
+        return;
+    if (pls->framerate.num > 0 && pls->framerate.den > 0) {
+        st->avg_frame_rate = pls->framerate;
+#if FF_API_R_FRAME_RATE
+        st->r_frame_rate = pls->framerate;
+#endif
+    } else if (!initial && period_changed) {
+        if (reliable_inner_rate(ist->avg_frame_rate, ist->time_base))
+            st->avg_frame_rate = ist->avg_frame_rate;
+#if FF_API_R_FRAME_RATE
+        if (reliable_inner_rate(ist->r_frame_rate, ist->time_base))
+            st->r_frame_rate = ist->r_frame_rate;
+#endif
+    }
+}
+
+static enum AVStreamParseType outer_parsing(const AVStream *inner)
+{
+    enum AVStreamParseType parsing = cffstream(inner)->need_parsing;
+
+    /* av_read_frame() already parsed the nested stream into complete frames.
+     * A second full AC-3 parser can retain the final frame across a Period. */
+    if (inner->codecpar->codec_type == AVMEDIA_TYPE_AUDIO &&
+        (inner->codecpar->codec_id == AV_CODEC_ID_AC3 ||
+         inner->codecpar->codec_id == AV_CODEC_ID_EAC3) &&
+        parsing == AVSTREAM_PARSE_FULL)
+        return AVSTREAM_PARSE_HEADERS;
+    return parsing;
+}
+
 static int open_demux_for_component(AVFormatContext *s, struct representation *pls)
 {
     int ret = 0;
@@ -3573,21 +3912,43 @@ static int open_demux_for_component(AVFormatContext *s, struct representation *p
     if (!pls->last_seq_no)
         pls->last_seq_no = calc_max_seg_no(pls, s->priv_data);
 
-    ret = reopen_demux_for_component(s, pls);
+    ret = reopen_demux_for_component(s, pls, 0);
     if (ret < 0)
         return ret;
 
+    pls->assoc_stream = av_calloc(pls->ctx->nb_streams, sizeof(*pls->assoc_stream));
+    pls->inner_codecpar = av_calloc(pls->ctx->nb_streams, sizeof(*pls->inner_codecpar));
+    if (pls->ctx->nb_streams && (!pls->assoc_stream || !pls->inner_codecpar))
+        return AVERROR(ENOMEM);
+    pls->nb_assoc_stream = pls->ctx->nb_streams;
+
     for (i = 0; i < pls->ctx->nb_streams; i++) {
         AVStream *st = avformat_new_stream(s, NULL);
-        FFStream *sti = ffstream(st);
+        FFStream *sti;
         const AVStream *ist = pls->ctx->streams[i];
-        const FFStream *isti = cffstream(ist);
         if (!st)
             return AVERROR(ENOMEM);
 
-        st->id = i + pls->stream_index;
+        sti = ffstream(st);
+        pls->assoc_stream[i] = st;
+        st->id = st->index;
 
         ret = avcodec_parameters_copy(st->codecpar, ist->codecpar);
+        if (ret < 0)
+            return ret;
+        pls->inner_codecpar[i] = avcodec_parameters_alloc();
+        if (!pls->inner_codecpar[i])
+            return AVERROR(ENOMEM);
+        ret = avcodec_parameters_copy(pls->inner_codecpar[i], ist->codecpar);
+        if (ret < 0)
+            return ret;
+        ret = av_dict_set_int(&st->metadata, "dash_generation", 0, 0);
+        if (ret < 0)
+            return ret;
+        ret = av_dict_set_int(&st->metadata, "dash_period_start", pls->period_start, 0);
+        if (ret < 0)
+            return ret;
+        ret = av_dict_set(&st->metadata, "dash_available", "1", 0);
         if (ret < 0)
             return ret;
 
@@ -3595,7 +3956,13 @@ static int open_demux_for_component(AVFormatContext *s, struct representation *p
 
         // copy disposition
         st->disposition = ist->disposition;
-        sti->need_parsing = isti->need_parsing;
+        if (pls->role) {
+            st->disposition &= ~AV_DISPOSITION_DEFAULT;
+            if (!av_strcasecmp(pls->role, "main"))
+                st->disposition |= AV_DISPOSITION_DEFAULT;
+        }
+        sync_stream_frame_rate(pls, st, ist, 1, 0);
+        sti->need_parsing = outer_parsing(ist);
     }
 
     for (i = 0; i < pls->ctx->nb_stream_groups; i++) {
@@ -3613,7 +3980,7 @@ static int open_demux_for_component(AVFormatContext *s, struct representation *p
 
         for (int j = 0; j < istg->nb_entries; j++) {
             AVStream *ist = istg->entries[j]->stream;
-            AVStream *st = s->streams[ist->index + pls->stream_index];
+            AVStream *st = pls->assoc_stream[ist->index];
             ret = avformat_stream_group_add_stream(stg, st);
             if (ret < 0)
                 return ret;
@@ -3681,12 +4048,11 @@ static int copy_init_section(struct representation *rep_dest, struct representat
     return 0;
 }
 
-static void move_metadata(AVStream *st, const char *key, char **value)
+static int copy_metadata(AVStream *st, const char *key, const char *value)
 {
-    if (*value) {
-        av_dict_set(&st->metadata, key, *value, AV_DICT_DONT_STRDUP_VAL);
-        *value = NULL;
-    }
+    if (value)
+        return av_dict_set(&st->metadata, key, value, 0);
+    return 0;
 }
 
 /* dash_subtitle_default_discard: the streams of all subtitle representations
@@ -3750,6 +4116,13 @@ static int dash_read_header(AVFormatContext *s)
             }
         }
     }
+    {
+        struct representation **lists[] = { c->videos, c->audios, c->subtitles };
+        int counts[] = { c->n_videos, c->n_audios, c->n_subtitles };
+        for (i = 0; i < FF_ARRAY_ELEMS(lists); i++)
+            for (j = 0; j < counts[i]; j++)
+                lists[i][j]->track_rank = representation_rank(lists[i], counts[i], j);
+    }
     for (i = 0; i < c->n_videos + c->n_audios + c->n_subtitles; i++) {
         rep = i < c->n_videos ? c->videos[i] :
               i < c->n_videos + c->n_audios ? c->audios[i - c->n_videos] :
@@ -3759,8 +4132,19 @@ static int dash_read_header(AVFormatContext *s)
         rep->ts_base = rep->part_offset;
         rep->last_end = AV_NOPTS_VALUE;
         if ((rep->id && !rep->match_id && !(rep->match_id = av_strdup(rep->id))) ||
-            (rep->lang && !rep->match_lang && !(rep->match_lang = av_strdup(rep->lang))))
+            (rep->lang && !rep->match_lang && !(rep->match_lang = av_strdup(rep->lang))) ||
+            (rep->role && !rep->match_role && !(rep->match_role = av_strdup(rep->role))))
             return AVERROR(ENOMEM);
+    }
+    if (c->multi_period) {
+        struct representation *first = c->n_videos ? c->videos[0] :
+                                       c->n_audios ? c->audios[0] : c->subtitles[0];
+        struct period *p = period_at(c, first->period_start);
+        if (!p)
+            return AVERROR_INVALIDDATA;
+        map_period_tracks(p, NULL, AVMEDIA_TYPE_VIDEO, c->videos, c->n_videos);
+        map_period_tracks(p, NULL, AVMEDIA_TYPE_AUDIO, c->audios, c->n_audios);
+        map_period_tracks(p, NULL, AVMEDIA_TYPE_SUBTITLE, c->subtitles, c->n_subtitles);
     }
 
     /* If this isn't a live stream, fill the total duration of the
@@ -3832,6 +4216,11 @@ static int dash_read_header(AVFormatContext *s)
 
     if (!stream_index)
         return AVERROR_INVALIDDATA;
+    rep = c->n_videos ? c->videos[0] : c->n_audios ? c->audios[0] : c->subtitles[0];
+    c->catalog_period_start = rep->period_start;
+    if ((ret = av_dict_set_int(&s->metadata, "dash_period_start", c->catalog_period_start, 0)) < 0 ||
+        (ret = av_dict_set_int(&s->metadata, "dash_catalog_generation", 0, 0)) < 0)
+        return ret;
 
     /* Create a program */
     program = av_new_program(s, 0);
@@ -3840,45 +4229,36 @@ static int dash_read_header(AVFormatContext *s)
 
     for (i = 0; i < c->n_videos; i++) {
         rep = c->videos[i];
-        rep->assoc_stream = av_malloc_array(rep->ctx->nb_streams, sizeof(*rep->assoc_stream));
-        if (!rep->assoc_stream)
-            return AVERROR(ENOMEM);
-        rep->nb_assoc_stream = rep->ctx->nb_streams;
-        for (int j = 0; j < rep->ctx->nb_streams; j++) {
-            av_program_add_stream_index(s, 0, rep->stream_index + j);
-            rep->assoc_stream[j] = s->streams[rep->stream_index + j];
-        }
-        if (rep->bandwidth > 0)
-            av_dict_set_int(&rep->assoc_stream[0]->metadata, "variant_bitrate", rep->bandwidth, 0);
-        move_metadata(rep->assoc_stream[0], "id", &rep->id);
+        for (int j = 0; j < rep->nb_assoc_stream; j++)
+            av_program_add_stream_index(s, 0, rep->assoc_stream[j]->index);
+        if ((rep->bandwidth > 0 &&
+             (ret = av_dict_set_int(&rep->assoc_stream[0]->metadata, "variant_bitrate", rep->bandwidth, 0)) < 0) ||
+            (ret = copy_metadata(rep->assoc_stream[0], "id", rep->id)) < 0 ||
+            (ret = copy_metadata(rep->assoc_stream[0], "language", rep->lang)) < 0 ||
+            (ret = copy_metadata(rep->assoc_stream[0], "role", rep->role)) < 0)
+            return ret;
     }
     for (i = 0; i < c->n_audios; i++) {
         rep = c->audios[i];
-        rep->assoc_stream = av_malloc_array(rep->ctx->nb_streams, sizeof(*rep->assoc_stream));
-        if (!rep->assoc_stream)
-            return AVERROR(ENOMEM);
-        rep->nb_assoc_stream = rep->ctx->nb_streams;
-        for (int j = 0; j < rep->ctx->nb_streams; j++) {
-            av_program_add_stream_index(s, 0, rep->stream_index + j);
-            rep->assoc_stream[j] = s->streams[rep->stream_index + j];
-        }
-        if (rep->bandwidth > 0)
-            av_dict_set_int(&rep->assoc_stream[0]->metadata, "variant_bitrate", rep->bandwidth, 0);
-        move_metadata(rep->assoc_stream[0], "id", &rep->id);
-        move_metadata(rep->assoc_stream[0], "language", &rep->lang);
+        for (int j = 0; j < rep->nb_assoc_stream; j++)
+            av_program_add_stream_index(s, 0, rep->assoc_stream[j]->index);
+        if ((rep->bandwidth > 0 &&
+             (ret = av_dict_set_int(&rep->assoc_stream[0]->metadata, "variant_bitrate", rep->bandwidth, 0)) < 0) ||
+            (ret = copy_metadata(rep->assoc_stream[0], "id", rep->id)) < 0 ||
+            (ret = copy_metadata(rep->assoc_stream[0], "language", rep->lang)) < 0 ||
+            (ret = copy_metadata(rep->assoc_stream[0], "role", rep->role)) < 0)
+            return ret;
     }
     for (i = 0; i < c->n_subtitles; i++) {
         rep = c->subtitles[i];
-        rep->assoc_stream = av_malloc_array(rep->ctx->nb_streams, sizeof(*rep->assoc_stream));
-        if (!rep->assoc_stream)
-            return AVERROR(ENOMEM);
-        rep->nb_assoc_stream = rep->ctx->nb_streams;
-        for (int j = 0; j < rep->ctx->nb_streams; j++) {
-            av_program_add_stream_index(s, 0, rep->stream_index + j);
-            rep->assoc_stream[j] = s->streams[rep->stream_index + j];
-        }
-        move_metadata(rep->assoc_stream[0], "id", &rep->id);
-        move_metadata(rep->assoc_stream[0], "language", &rep->lang);
+        for (int j = 0; j < rep->nb_assoc_stream; j++)
+            av_program_add_stream_index(s, 0, rep->assoc_stream[j]->index);
+        if ((rep->bandwidth > 0 &&
+             (ret = av_dict_set_int(&rep->assoc_stream[0]->metadata, "variant_bitrate", rep->bandwidth, 0)) < 0) ||
+            (ret = copy_metadata(rep->assoc_stream[0], "id", rep->id)) < 0 ||
+            (ret = copy_metadata(rep->assoc_stream[0], "language", rep->lang)) < 0 ||
+            (ret = copy_metadata(rep->assoc_stream[0], "role", rep->role)) < 0)
+            return ret;
     }
 
     /* Create stream groups if needed */
@@ -3952,6 +4332,8 @@ static void recheck_discard_flags(AVFormatContext *s, struct representation **p,
         struct representation *pls = p[i];
         int needed = !pls->nb_assoc_stream;
 
+        if (pls->unavailable)
+            continue;
         for (int j = 0; j < pls->nb_assoc_stream; j++)
             needed |= pls->assoc_stream[j]->discard < AVDISCARD_ALL;
 
@@ -3963,6 +4345,8 @@ static void recheck_discard_flags(AVFormatContext *s, struct representation **p,
 
             pls->cur_seg_offset = 0;
             pls->init_sec_buf_read_offset = 0;
+            /* A pending restart belongs to the closed demuxer. */
+            pls->is_restart_needed = 0;
             pls->drop_pending = 0;
             if (by_time) {
                 /* in ms, on the timeline of the returned packets */
@@ -3972,7 +4356,9 @@ static void recheck_discard_flags(AVFormatContext *s, struct representation **p,
                 if (pls->n_timelines || c->multi_period) {
                     /* the segment of the SegmentTimeline (or of the
                      * Period), as for a seek */
-                    dash_seek(s, pls, position, 0, 1);
+                    ret = dash_seek(s, pls, position, 0, 1);
+                    if (ret < 0 || pls->unavailable)
+                        continue;
                 } else {
                     /* Segments of a fixed duration are counted from the
                      * presentation time offset; the returned packets were
@@ -4000,7 +4386,7 @@ static void recheck_discard_flags(AVFormatContext *s, struct representation **p,
                     pls->cur_seq_no = FFMAX(pls->cur_seq_no, p[j]->cur_seq_no);
                 }
             }
-            ret = reopen_demux_for_component(s, pls);
+            ret = reopen_demux_for_component(s, pls, 0);
             if (ret >= 0)
                 pls->inactive = 0;
             if (ret >= 0 && by_time && pls->n_fragments == 1) {
@@ -4051,6 +4437,513 @@ static int switch_in_drop(struct representation *pls, const AVPacket *pkt, AVRat
     return 0;
 }
 
+static int codec_parameters_changed(const AVCodecParameters *a,
+                                    const AVCodecParameters *b)
+{
+    if (a->codec_type != b->codec_type || a->codec_id != b->codec_id ||
+        a->codec_tag != b->codec_tag || a->format != b->format ||
+        a->profile != b->profile || a->level != b->level ||
+        a->width != b->width || a->height != b->height ||
+        a->sample_rate != b->sample_rate ||
+        a->bits_per_coded_sample != b->bits_per_coded_sample ||
+        a->bits_per_raw_sample != b->bits_per_raw_sample ||
+        a->block_align != b->block_align || a->frame_size != b->frame_size ||
+        a->field_order != b->field_order || a->color_range != b->color_range ||
+        a->color_primaries != b->color_primaries || a->color_trc != b->color_trc ||
+        a->color_space != b->color_space || a->chroma_location != b->chroma_location ||
+        av_cmp_q(a->sample_aspect_ratio, b->sample_aspect_ratio) ||
+        av_channel_layout_compare(&a->ch_layout, &b->ch_layout) ||
+        a->extradata_size != b->extradata_size ||
+        (a->extradata_size && memcmp(a->extradata, b->extradata, a->extradata_size)) ||
+        a->nb_coded_side_data != b->nb_coded_side_data)
+        return 1;
+    for (int i = 0; i < a->nb_coded_side_data; i++) {
+        const AVPacketSideData *x = &a->coded_side_data[i];
+        const AVPacketSideData *y = &b->coded_side_data[i];
+        if (x->type != y->type || x->size != y->size ||
+            (x->size && memcmp(x->data, y->data, x->size)))
+            return 1;
+    }
+    return 0;
+}
+
+static int metadata_differs(const AVDictionary *metadata, const char *key,
+                            const char *value)
+{
+    const AVDictionaryEntry *entry = av_dict_get(metadata, key, NULL, 0);
+    return value ? !entry || strcmp(entry->value, value) : !!entry;
+}
+
+/* Compare against the last inner configuration, not the outer codecpar:
+ * probing and parsing may have enriched the latter since it was copied. */
+static int update_stream_parameters(struct representation *pls, AVPacket *pkt)
+{
+    int i = pkt->stream_index, ret;
+    AVStream *st = pls->assoc_stream[i];
+    AVStream *ist = pls->ctx->streams[i];
+    AVCodecParameters *old = pls->inner_codecpar[i];
+    AVCodecParameters *copy = NULL, *snapshot = NULL;
+    AVDictionary *metadata = NULL;
+    const AVDictionaryEntry *generation;
+    char start[32], bitrate[32];
+    int config_changed, catalog_changed, period_changed, extra_changed, rate_changed = 0;
+
+    snprintf(start, sizeof(start), "%"PRId64, pls->period_start);
+    snprintf(bitrate, sizeof(bitrate), "%d", pls->bandwidth);
+    config_changed = codec_parameters_changed(old, ist->codecpar);
+    period_changed = metadata_differs(st->metadata, "dash_period_start", start);
+    catalog_changed = !i &&
+        (metadata_differs(st->metadata, "id", pls->id) ||
+         metadata_differs(st->metadata, "language", pls->lang) ||
+         metadata_differs(st->metadata, "role", pls->role) ||
+         metadata_differs(st->metadata, "variant_bitrate",
+                          pls->bandwidth > 0 ? bitrate : NULL));
+    rate_changed = pls->framerate.num > 0 && pls->framerate.den > 0 &&
+                   av_cmp_q(st->avg_frame_rate, pls->framerate);
+#if FF_API_R_FRAME_RATE
+    rate_changed |= pls->framerate.num > 0 && pls->framerate.den > 0 &&
+                    av_cmp_q(st->r_frame_rate, pls->framerate);
+#endif
+    if (!config_changed && !period_changed && !catalog_changed && !rate_changed)
+        return 0;
+    extra_changed = old->extradata_size != ist->codecpar->extradata_size ||
+                    (old->extradata_size &&
+                     memcmp(old->extradata, ist->codecpar->extradata,
+                            old->extradata_size));
+    if (config_changed) {
+        copy = avcodec_parameters_alloc();
+        snapshot = avcodec_parameters_alloc();
+        if (!copy || !snapshot) {
+            ret = AVERROR(ENOMEM);
+            goto end;
+        }
+        if ((ret = avcodec_parameters_copy(copy, ist->codecpar)) < 0 ||
+            (ret = avcodec_parameters_copy(snapshot, ist->codecpar)) < 0)
+            goto end;
+    }
+    if (config_changed && extra_changed &&
+        !av_packet_side_data_get(pkt->side_data, pkt->side_data_elems,
+                                 AV_PKT_DATA_NEW_EXTRADATA)) {
+        uint8_t *data = av_packet_new_side_data(pkt, AV_PKT_DATA_NEW_EXTRADATA,
+                                               copy->extradata_size);
+        if (!data) {
+            ret = AVERROR(ENOMEM);
+            goto end;
+        }
+        if (copy->extradata_size)
+            memcpy(data, copy->extradata, copy->extradata_size);
+    }
+    ret = av_dict_copy(&metadata, st->metadata, 0);
+    if (ret < 0 ||
+        (ret = av_dict_set(&metadata, "dash_period_start", start, 0)) < 0)
+        goto end;
+    if (catalog_changed &&
+        ((ret = av_dict_set(&metadata, "id", pls->id, 0)) < 0 ||
+         (ret = av_dict_set(&metadata, "language", pls->lang, 0)) < 0 ||
+         (ret = av_dict_set(&metadata, "role", pls->role, 0)) < 0 ||
+         (ret = av_dict_set(&metadata, "variant_bitrate",
+                            pls->bandwidth > 0 ? bitrate : NULL, 0)) < 0))
+        goto end;
+    generation = av_dict_get(st->metadata, "dash_generation", NULL, 0);
+    if ((config_changed || catalog_changed || rate_changed) &&
+        (ret = av_dict_set_int(&metadata, "dash_generation",
+                               generation ? av_sat_add64(strtoll(generation->value, NULL, 10), 1) : 1, 0)) < 0)
+        goto end;
+    if (config_changed) {
+        FFSWAP(AVCodecParameters, *st->codecpar, *copy);
+        FFSWAP(AVCodecParameters, *old, *snapshot);
+        ffstream(st)->need_context_update = 1;
+        ffstream(st)->need_parsing = outer_parsing(ist);
+    }
+    sync_stream_frame_rate(pls, st, ist, 0, period_changed);
+    if (catalog_changed) {
+        st->disposition = ist->disposition;
+        if (pls->role) {
+            st->disposition &= ~AV_DISPOSITION_DEFAULT;
+            if (!av_strcasecmp(pls->role, "main"))
+                st->disposition |= AV_DISPOSITION_DEFAULT;
+        }
+    }
+    av_dict_free(&st->metadata);
+    st->metadata = metadata;
+    metadata = NULL;
+    st->event_flags |= AVSTREAM_EVENT_FLAG_METADATA_UPDATED;
+    pls->parent->event_flags |= AVFMT_EVENT_FLAG_METADATA_UPDATED;
+    ret = 0;
+end:
+    av_dict_free(&metadata);
+    avcodec_parameters_free(&copy);
+    avcodec_parameters_free(&snapshot);
+    return ret;
+}
+
+static int defer_stream_update(AVFormatContext *s, struct representation *pls,
+                               const AVPacket *pkt)
+{
+    int i = pkt->stream_index;
+    char start[32], bitrate[32];
+    AVStream *st = pls->assoc_stream[i];
+    const PacketListEntry *entry;
+
+    /* find_stream_info may still hold packets with the old codecpar.  End
+     * that probe and deliver its queue before publishing this packet's
+     * configuration; dash_read_packet retains the packet in the meantime. */
+    if (!ffformatcontext(s)->packet_buffer.head)
+        return 0;
+    snprintf(start, sizeof(start), "%"PRId64, pls->period_start);
+    snprintf(bitrate, sizeof(bitrate), "%d", pls->bandwidth);
+    if (((DASHContext *)s->priv_data)->multi_period &&
+        ((DASHContext *)s->priv_data)->catalog_period_start != pls->period_start)
+        return 1;
+    if (!codec_parameters_changed(pls->inner_codecpar[i], pls->ctx->streams[i]->codecpar) &&
+        !av_packet_side_data_get(pkt->side_data, pkt->side_data_elems,
+                                 AV_PKT_DATA_NEW_EXTRADATA) &&
+        !metadata_differs(st->metadata, "dash_period_start", start) &&
+        (i || (!metadata_differs(st->metadata, "id", pls->id) &&
+               !metadata_differs(st->metadata, "language", pls->lang) &&
+               !metadata_differs(st->metadata, "role", pls->role) &&
+               !metadata_differs(st->metadata, "variant_bitrate",
+                                 pls->bandwidth > 0 ? bitrate : NULL))))
+        return 0;
+    for (entry = ffformatcontext(s)->packet_buffer.head; entry; entry = entry->next)
+        if (entry->pkt.stream_index == st->index)
+            return 1;
+    return 0;
+}
+
+static enum AVCodecID manifest_codec_id(const struct representation *rep)
+{
+    unsigned tag;
+    if (!rep->codecs || strlen(rep->codecs) < 4)
+        return AV_CODEC_ID_NONE;
+    if (!av_strncasecmp(rep->codecs, "mp4a", 4))
+        return AV_CODEC_ID_AAC;
+    tag = MKTAG(rep->codecs[0], rep->codecs[1], rep->codecs[2], rep->codecs[3]);
+    return ff_codec_get_id(rep->type == AVMEDIA_TYPE_AUDIO ?
+                           ff_codec_movaudio_tags : ff_codec_movvideo_tags, tag);
+}
+
+static int add_catalog_rep(AVFormatContext *s, const struct representation *src, int rank)
+{
+    DASHContext *c = s->priv_data;
+    struct representation *rep = clone_rep(c, src);
+    struct representation ***list;
+    int *count, ret;
+    AVStream *st;
+
+    if (!rep)
+        return AVERROR(ENOMEM);
+    switch (src->type) {
+    case AVMEDIA_TYPE_VIDEO: list = &c->videos; count = &c->n_videos; break;
+    case AVMEDIA_TYPE_AUDIO: list = &c->audios; count = &c->n_audios; break;
+    case AVMEDIA_TYPE_SUBTITLE: list = &c->subtitles; count = &c->n_subtitles; break;
+    default: free_representation(rep); return AVERROR_INVALIDDATA;
+    }
+    rep->track_rank = rank;
+    rep->ts_base = c->n_videos ? c->videos[0]->ts_base :
+                   c->n_audios ? c->audios[0]->ts_base :
+                   c->n_subtitles ? c->subtitles[0]->ts_base : rep->part_offset;
+    rep->last_end = AV_NOPTS_VALUE;
+    rep->cur_timestamp = c->cur_timestamp == AV_NOPTS_VALUE ? 0 : c->cur_timestamp;
+    rep->inactive = 1;
+    rep->assoc_stream = av_calloc(1, sizeof(*rep->assoc_stream));
+    rep->inner_codecpar = av_calloc(1, sizeof(*rep->inner_codecpar));
+    if (!rep->assoc_stream || !rep->inner_codecpar) {
+        ret = AVERROR(ENOMEM);
+        goto fail;
+    }
+    rep->nb_assoc_stream = 1;
+    rep->inner_codecpar[0] = avcodec_parameters_alloc();
+    if (!rep->inner_codecpar[0] || !(st = avformat_new_stream(s, NULL))) {
+        ret = AVERROR(ENOMEM);
+        goto fail;
+    }
+    rep->assoc_stream[0] = st;
+    rep->stream_index = st->index;
+    st->id = st->index;
+    st->discard = AVDISCARD_ALL;
+    avpriv_set_pts_info(st, 64, 1, 90000);
+    st->codecpar->codec_type = rep->type;
+    st->codecpar->codec_id = manifest_codec_id(rep);
+    st->codecpar->width = rep->width;
+    st->codecpar->height = rep->height;
+    st->codecpar->sample_rate = rep->sample_rate;
+    if (rep->channels)
+        av_channel_layout_default(&st->codecpar->ch_layout, rep->channels);
+    if (rep->role && !av_strcasecmp(rep->role, "main"))
+        st->disposition |= AV_DISPOSITION_DEFAULT;
+    if ((ret = avcodec_parameters_copy(rep->inner_codecpar[0], st->codecpar)) < 0 ||
+        (ret = av_dict_set(&st->metadata, "id", rep->id, 0)) < 0 ||
+        (ret = av_dict_set(&st->metadata, "language", rep->lang, 0)) < 0 ||
+        (ret = av_dict_set(&st->metadata, "role", rep->role, 0)) < 0 ||
+        (ret = av_dict_set_int(&st->metadata, "dash_generation", 0, 0)) < 0 ||
+        (ret = av_dict_set_int(&st->metadata, "dash_period_start", src->period_start, 0)) < 0 ||
+        (ret = av_dict_set(&st->metadata, "dash_available", "1", 0)) < 0)
+        goto fail;
+    if (rep->bandwidth > 0 &&
+        (ret = av_dict_set_int(&st->metadata, "variant_bitrate", rep->bandwidth, 0)) < 0)
+        goto fail;
+    if ((ret = av_dynarray_add_nofree(list, count, rep)) < 0)
+        goto fail;
+    av_program_add_stream_index(s, 0, st->index);
+    st->event_flags |= AVSTREAM_EVENT_FLAG_METADATA_UPDATED;
+    return 0;
+fail:
+    free_representation(rep);
+    return ret;
+}
+
+static int update_manifest_codec(struct representation *rep, const struct representation *src)
+{
+    AVStream *st = rep->assoc_stream[0];
+    AVCodecParameters *par;
+    enum AVCodecID id = manifest_codec_id(src);
+    int ret;
+
+    if (rep->ctx || id == AV_CODEC_ID_NONE ||
+        (id == st->codecpar->codec_id &&
+         (!src->width || src->width == st->codecpar->width) &&
+         (!src->height || src->height == st->codecpar->height) &&
+         (!src->sample_rate || src->sample_rate == st->codecpar->sample_rate) &&
+         (!src->channels || src->channels == st->codecpar->ch_layout.nb_channels)))
+        return 0;
+    par = avcodec_parameters_alloc();
+    if (!par)
+        return AVERROR(ENOMEM);
+    if (id == st->codecpar->codec_id) {
+        ret = avcodec_parameters_copy(par, st->codecpar);
+        if (ret < 0) {
+            avcodec_parameters_free(&par);
+            return ret;
+        }
+    }
+    par->codec_type = src->type;
+    par->codec_id = id;
+    if (src->width)
+        par->width = src->width;
+    if (src->height)
+        par->height = src->height;
+    if (src->sample_rate)
+        par->sample_rate = src->sample_rate;
+    if (src->channels) {
+        av_channel_layout_uninit(&par->ch_layout);
+        av_channel_layout_default(&par->ch_layout, src->channels);
+    }
+    FFSWAP(AVCodecParameters, *st->codecpar, *par);
+    avcodec_parameters_free(&par);
+    ffstream(st)->need_context_update = 1;
+    return 1;
+}
+
+static int refresh_rep_info(struct representation *rep, const struct representation *src)
+{
+    char *id = NULL, *lang = NULL, *role = NULL, *codecs = NULL;
+    if ((src->id && !(id = av_strdup(src->id))) ||
+        (src->lang && !(lang = av_strdup(src->lang))) ||
+        (src->role && !(role = av_strdup(src->role))) ||
+        (src->codecs && !(codecs = av_strdup(src->codecs)))) {
+        av_free(id); av_free(lang); av_free(role); av_free(codecs);
+        return AVERROR(ENOMEM);
+    }
+    av_freep(&rep->id);
+    av_freep(&rep->lang);
+    av_freep(&rep->role);
+    av_freep(&rep->codecs);
+    rep->id = id;
+    rep->lang = lang;
+    rep->role = role;
+    rep->codecs = codecs;
+    rep->bandwidth = src->bandwidth;
+    rep->framerate = src->framerate;
+    rep->width = src->width;
+    rep->height = src->height;
+    rep->sample_rate = src->sample_rate;
+    rep->channels = src->channels;
+    return 0;
+}
+
+static int publish_catalog_stream(AVFormatContext *s, struct representation *rep,
+                                  const struct representation *src, int64_t start,
+                                  int codec_changed)
+{
+    int changed = 0, ret;
+    char start_value[32], bitrate[32];
+
+    snprintf(start_value, sizeof(start_value), "%"PRId64, start);
+    if (src)
+        snprintf(bitrate, sizeof(bitrate), "%d", src->bandwidth);
+    for (int i = 0; i < rep->nb_assoc_stream; i++) {
+        AVStream *st = rep->assoc_stream[i];
+        const AVDictionaryEntry *generation;
+        int config_changed = (!i && codec_changed) ||
+                             metadata_differs(st->metadata, "dash_available", src ? "1" : "0");
+        int period_changed = metadata_differs(st->metadata, "dash_period_start", start_value);
+        const AVDictionaryEntry *available = av_dict_get(st->metadata, "dash_available", NULL, 0);
+        /* A dormant parser can still hold the last frame of an older Period. */
+        if (src && available && !strcmp(available->value, "0") && ffstream(st)->parser) {
+            av_parser_close(ffstream(st)->parser);
+            ffstream(st)->parser = NULL;
+        }
+        if (src && !i) {
+            config_changed |= metadata_differs(st->metadata, "id", src->id) ||
+                              metadata_differs(st->metadata, "language", src->lang) ||
+                              metadata_differs(st->metadata, "role", src->role) ||
+                              metadata_differs(st->metadata, "variant_bitrate",
+                                               src->bandwidth > 0 ? bitrate : NULL);
+        }
+        if (!config_changed && !period_changed)
+            continue;
+        generation = av_dict_get(st->metadata, "dash_generation", NULL, 0);
+        if (config_changed) {
+            int64_t value = generation ? strtoll(generation->value, NULL, 10) : 0;
+            if ((ret = av_dict_set_int(&st->metadata, "dash_generation", av_sat_add64(value, 1), 0)) < 0)
+                return ret;
+        }
+        if ((ret = av_dict_set(&st->metadata, "dash_available", src ? "1" : "0", 0)) < 0 ||
+            (ret = av_dict_set(&st->metadata, "dash_period_start", start_value, 0)) < 0)
+            return ret;
+        if (src && !i) {
+            if ((ret = av_dict_set(&st->metadata, "id", src->id, 0)) < 0 ||
+                (ret = av_dict_set(&st->metadata, "language", src->lang, 0)) < 0 ||
+                (ret = av_dict_set(&st->metadata, "role", src->role, 0)) < 0 ||
+                (ret = av_dict_set(&st->metadata, "variant_bitrate",
+                                   src->bandwidth > 0 ? bitrate : NULL, 0)) < 0)
+                return ret;
+            st->disposition &= ~AV_DISPOSITION_DEFAULT;
+            if (src->role && !av_strcasecmp(src->role, "main"))
+                st->disposition |= AV_DISPOSITION_DEFAULT;
+        }
+        st->event_flags |= AVSTREAM_EVENT_FLAG_METADATA_UPDATED;
+        changed |= config_changed || period_changed;
+    }
+    return changed;
+}
+
+/* The catalog follows a packet's Period, never a future MPD announcement. */
+static int reconcile_catalog(AVFormatContext *s, struct period *p,
+                             struct representation *current)
+{
+    DASHContext *c = s->priv_data;
+    struct representation **sources[] = { p->videos, p->audios, p->subtitles };
+    int source_counts[] = { p->n_videos, p->n_audios, p->n_subtitles };
+    int changed = p->start != c->catalog_period_start, ret;
+
+    map_period_tracks(p, NULL, AVMEDIA_TYPE_VIDEO, c->videos, c->n_videos);
+    map_period_tracks(p, NULL, AVMEDIA_TYPE_AUDIO, c->audios, c->n_audios);
+    map_period_tracks(p, NULL, AVMEDIA_TYPE_SUBTITLE, c->subtitles, c->n_subtitles);
+    for (int l = 0; l < 3; l++) {
+        for (int i = 0; i < source_counts[l]; i++) {
+            struct representation *src = sources[l][i];
+            struct representation **list = l == 0 ? c->videos : l == 1 ? c->audios : c->subtitles;
+            int n = l == 0 ? c->n_videos : l == 1 ? c->n_audios : c->n_subtitles;
+            int rank = src->track_rank, found = 0;
+            for (int j = 0; j < n; j++)
+                if (list[j]->track_rank == rank && matches_track(list[j], src)) {
+                    found = 1;
+                    break;
+                }
+            if (!found) {
+                if ((ret = add_catalog_rep(s, src, rank)) < 0)
+                    return ret;
+                changed = 1;
+            }
+        }
+    }
+    for (int l = 0; l < 3; l++) {
+        struct representation **list = l == 0 ? c->videos : l == 1 ? c->audios : c->subtitles;
+        int n = l == 0 ? c->n_videos : l == 1 ? c->n_audios : c->n_subtitles;
+        for (int i = 0; i < n; i++) {
+            struct representation *rep = list[i];
+            struct representation *src = match_rep(p, rep, list, n);
+            int codec_changed = 0;
+            if (rep != current && (!src || (rep->period_start != p->start &&
+                                            rep->period_start < p->start))) {
+                if (rep->ctx)
+                    close_demux_for_component(rep);
+                ff_format_io_close(s, &rep->input);
+                rep->inactive = 1;
+                rep->ended = !src;
+                rep->unavailable = !src;
+                if (src) {
+                    if ((ret = load_part(c, rep, src)) < 0)
+                        return ret;
+                    rep->cur_seq_no = part_seq_at(rep, p->start);
+                    rep->cur_timestamp = c->cur_timestamp == AV_NOPTS_VALUE ? 0 : c->cur_timestamp;
+                }
+            } else if (src && rep->unavailable) {
+                rep->unavailable = 0;
+                rep->ended = 0;
+            }
+            if (src && rep->period_start == p->start) {
+                if ((ret = refresh_rep_info(rep, src)) < 0)
+                    return ret;
+                if (rep != current && (codec_changed = update_manifest_codec(rep, src)) < 0)
+                    return codec_changed;
+            }
+            ret = publish_catalog_stream(s, rep, src, p->start, codec_changed);
+            if (ret < 0)
+                return ret;
+            changed |= ret;
+        }
+    }
+    if (changed) {
+        c->catalog_period_start = p->start;
+        c->catalog_generation = av_sat_add64(c->catalog_generation, 1);
+        if ((ret = av_dict_set_int(&s->metadata, "dash_period_start", p->start, 0)) < 0 ||
+            (ret = av_dict_set_int(&s->metadata, "dash_catalog_generation",
+                                   c->catalog_generation, 0)) < 0)
+            return ret;
+        s->event_flags |= AVFMT_EVENT_FLAG_METADATA_UPDATED;
+    }
+    c->catalog_dirty = 0;
+    return 0;
+}
+
+static int advance_empty_period(AVFormatContext *s)
+{
+    DASHContext *c = s->priv_data;
+    struct representation **lists[] = { c->videos, c->audios, c->subtitles };
+    int counts[] = { c->n_videos, c->n_audios, c->n_subtitles };
+    struct period *next = NULL;
+    struct representation *reference = NULL;
+    int selected_ended = 0, ret;
+
+    if (!c->multi_period)
+        return AVERROR_EOF;
+    for (int l = 0; l < 3; l++)
+        for (int i = 0; i < counts[l]; i++)
+            if (lists[l][i]->ended && !lists[l][i]->unavailable)
+                for (int j = 0; j < lists[l][i]->nb_assoc_stream; j++)
+                    if (lists[l][i]->assoc_stream[j]->discard < AVDISCARD_ALL) {
+                        selected_ended = 1;
+                        if (!reference)
+                            reference = lists[l][i];
+                    }
+    if (!selected_ended)
+        return AVERROR_EOF;
+    for (int i = 0; i < c->n_period_list; i++) {
+        struct period *p = c->period_list[i];
+        if (p->start > c->catalog_period_start && (!next || p->start < next->start))
+            next = p;
+    }
+    if (!next)
+        return AVERROR_EOF;
+    if (ffformatcontext(s)->packet_buffer.head)
+        return AVERROR_EOF;
+    if (c->is_live &&
+        av_gettime() / 1000 - c->availability_start_time * 1000 < next->start + 4000)
+        return AVERROR(EAGAIN);
+    if (reference) {
+        int64_t shift = reference->ts_base;
+        if (reference->n_fragments != 1 && c->first_pts_time != AV_NOPTS_VALUE)
+            shift = av_sat_add64(shift, c->first_pts_time);
+        c->cur_timestamp = av_rescale(av_sat_sub64(av_rescale(next->start, 1000, 1),
+                                                  shift), 90000, AV_TIME_BASE);
+    }
+    ret = reconcile_catalog(s, next, NULL);
+    return ret < 0 ? ret : AVERROR(EAGAIN);
+}
+
 /* Allowed distance of the first packet of a Period from that Period before
  * its timestamps are taken as they come (AV_TIME_BASE) */
 #define PART_CHECK_SLACK (60 * AV_TIME_BASE)
@@ -4073,7 +4966,7 @@ static int multi_period_packet(AVFormatContext *s, struct representation *pls, A
     if (pkt->stream_index >= pls->nb_assoc_stream || pkt->stream_index >= pls->ctx->nb_streams)
         return 1; /* a stream this representation did not have in its first Period */
     itb = pls->ctx->streams[pkt->stream_index]->time_base;
-    tb  = s->streams[pls->stream_index + pkt->stream_index]->time_base;
+    tb  = pls->assoc_stream[pkt->stream_index]->time_base;
     if (av_cmp_q(itb, tb))
         av_packet_rescale_ts(pkt, itb, tb);
     if (pkt->pts == AV_NOPTS_VALUE && pkt->dts == AV_NOPTS_VALUE)
@@ -4124,6 +5017,43 @@ static int dash_read_packet(AVFormatContext *s, AVPacket *pkt)
     struct representation *cur = NULL;
     struct representation *rep = NULL;
 
+    if (c->pending_rep) {
+        AVRational tb = c->pending_time_base;
+        if (ffformatcontext(s)->packet_buffer.head)
+            return AVERROR_EOF;
+        cur = c->pending_rep;
+        c->pending_rep = NULL;
+        if (cur->assoc_stream[c->pending_packet->stream_index]->discard >= AVDISCARD_ALL) {
+            av_packet_unref(c->pending_packet);
+            cur = NULL;
+        } else {
+            av_packet_move_ref(pkt, c->pending_packet);
+            ret = update_stream_parameters(cur, pkt);
+            if (ret < 0) {
+                av_packet_unref(pkt);
+                return ret;
+            }
+            if (c->multi_period &&
+                (c->catalog_period_start != cur->period_start || c->catalog_dirty)) {
+                struct period *p = period_at(c, cur->period_start);
+                if (p && (ret = reconcile_catalog(s, p, cur)) < 0) {
+                    av_packet_unref(pkt);
+                    return ret;
+                }
+            }
+            cur->cur_timestamp = av_rescale(pkt->pts, (int64_t)tb.num * 90000, tb.den);
+            if (pkt->pts != AV_NOPTS_VALUE && cur->type != AVMEDIA_TYPE_SUBTITLE)
+                c->cur_timestamp = cur->cur_timestamp;
+            pkt->stream_index = cur->assoc_stream[pkt->stream_index]->index;
+            return 0;
+        }
+    }
+
+    if (c->catalog_dirty && !ffformatcontext(s)->packet_buffer.head) {
+        struct period *p = period_at(c, c->catalog_period_start);
+        if (p && (ret = reconcile_catalog(s, p, NULL)) < 0)
+            return ret;
+    }
     recheck_discard_flags(s, c->videos, c->n_videos);
     recheck_discard_flags(s, c->audios, c->n_audios);
     recheck_discard_flags(s, c->subtitles, c->n_subtitles);
@@ -4158,13 +5088,18 @@ static int dash_read_packet(AVFormatContext *s, AVPacket *pkt)
     }
 
     if (!cur) {
-        return AVERROR_EOF;
+        return advance_empty_period(s);
     }
     while (!ff_check_interrupt(c->interrupt_callback) && !ret) {
         ret = av_read_frame(cur->ctx, pkt);
         if (ret >= 0) {
             AVRational tb = cur->ctx->streams[0]->time_base;
 
+            if (pkt->stream_index < 0 || pkt->stream_index >= cur->nb_assoc_stream ||
+                pkt->stream_index >= cur->ctx->nb_streams) {
+                av_packet_unref(pkt);
+                continue;
+            }
             if (c->multi_period) {
                 if (multi_period_packet(s, cur, pkt)) {
                     av_packet_unref(pkt);
@@ -4172,7 +5107,7 @@ static int dash_read_packet(AVFormatContext *s, AVPacket *pkt)
                         return AVERROR_EXIT;
                     continue;
                 }
-                tb = s->streams[cur->stream_index + pkt->stream_index]->time_base;
+                tb = cur->assoc_stream[pkt->stream_index]->time_base;
             }
             if(cur->n_fragments != 1)
             {
@@ -4204,11 +5139,34 @@ static int dash_read_packet(AVFormatContext *s, AVPacket *pkt)
                 continue;
             }
 
+            if (defer_stream_update(s, cur, pkt)) {
+                if (!c->pending_packet && !(c->pending_packet = av_packet_alloc())) {
+                    av_packet_unref(pkt);
+                    return AVERROR(ENOMEM);
+                }
+                av_packet_move_ref(c->pending_packet, pkt);
+                c->pending_rep = cur;
+                c->pending_time_base = tb;
+                return AVERROR_EOF;
+            }
+            ret = update_stream_parameters(cur, pkt);
+            if (ret < 0) {
+                av_packet_unref(pkt);
+                return ret;
+            }
+            if (c->multi_period &&
+                (c->catalog_period_start != cur->period_start || c->catalog_dirty)) {
+                struct period *p = period_at(c, cur->period_start);
+                if (p && (ret = reconcile_catalog(s, p, cur)) < 0) {
+                    av_packet_unref(pkt);
+                    return ret;
+                }
+            }
             /* If we got a packet, return it */
             cur->cur_timestamp = av_rescale(pkt->pts, (int64_t)tb.num * 90000, tb.den);
             if (pkt->pts != AV_NOPTS_VALUE && cur->type != AVMEDIA_TYPE_SUBTITLE)
                 c->cur_timestamp = cur->cur_timestamp;
-            pkt->stream_index += cur->stream_index;
+            pkt->stream_index = cur->assoc_stream[pkt->stream_index]->index;
             return 0;
         }
         if (cur->is_restart_needed) {
@@ -4219,7 +5177,7 @@ static int dash_read_packet(AVFormatContext *s, AVPacket *pkt)
                 cur->input_reuse = 1;
             else
                 ff_format_io_close(cur->parent, &cur->input);
-            ret = reopen_demux_for_component(s, cur);
+            ret = reopen_demux_for_component(s, cur, 1);
             if (ret < 0 && ret != AVERROR_EXIT && !c->is_live && !cur->ctx &&
                 cur->cur_seq_no >= cur->last_seq_no) {
                 /* The last segment number of a SegmentTemplate with a
@@ -4243,7 +5201,7 @@ static int dash_read_packet(AVFormatContext *s, AVPacket *pkt)
                 cur->cur_seg_offset = 0;
                 cur->init_sec_buf_read_offset = 0;
                 ff_format_io_close(cur->parent, &cur->input);
-                ret = reopen_demux_for_component(s, cur);
+                ret = reopen_demux_for_component(s, cur, 0);
             }
         } else if (ret == AVERROR_EOF) {
             close_demux_for_component(cur);
@@ -4263,6 +5221,7 @@ static int dash_read_packet(AVFormatContext *s, AVPacket *pkt)
 static int dash_close(AVFormatContext *s)
 {
     DASHContext *c = s->priv_data;
+    av_packet_free(&c->pending_packet);
     free_audio_list(c);
     free_video_list(c);
     free_subtitle_list(c);
@@ -4302,6 +5261,7 @@ static int dash_seek_multi_period(AVFormatContext *s, struct representation *pls
 {
     DASHContext *c = s->priv_data;
     struct representation *src = NULL;
+    struct period *target = NULL;
     int64_t t, shift = pls->ts_base;
     int changed = 0, ret;
 
@@ -4313,10 +5273,21 @@ static int dash_seek_multi_period(AVFormatContext *s, struct representation *pls
 
     for (int i = 0; i < c->n_period_list; i++) {
         struct period *p = c->period_list[i];
-        struct representation *r = match_rep(p, pls);
-        if (r && (!src || p->start <= t))
-            src = r;
+        if (!target || (p->start <= t && p->start > target->start))
+            target = p;
     }
+    if (target)
+        src = match_context_rep(c, target, pls);
+    if (!src) {
+        if (pls->ctx)
+            close_demux_for_component(pls);
+        ff_format_io_close(pls->parent, &pls->input);
+        pls->inactive = 1;
+        pls->ended = 1;
+        pls->unavailable = 1;
+        return 0;
+    }
+    pls->unavailable = 0;
     if (src && src->period_start != pls->period_start) {
         ret = load_part(c, pls, src);
         if (ret < 0)
@@ -4334,28 +5305,35 @@ static int dash_seek_multi_period(AVFormatContext *s, struct representation *pls
     av_log(pls->parent, AV_LOG_VERBOSE, "seek to %"PRId64" ms in the period from %"PRId64" ms\n",
            t, pls->period_start);
 
-    if (pls->n_fragments == 1) {
+    if (pls->type != AVMEDIA_TYPE_SUBTITLE &&
+        pls->n_fragments == 1 && !pls->init_section &&
+        !pls->n_timelines && !pls->url_template && !c->is_live) {
         /* a Period that is a single file: seek in its demuxer */
         pls->cur_seq_no = 0;
         if (dry_run)
             return 0;
         if (changed || !pls->ctx) {
             ff_format_io_close(pls->parent, &pls->input);
-            ret = reopen_demux_for_component(s, pls);
+            ret = reopen_demux_for_component(s, pls, 0);
             if (ret < 0)
                 return ret;
         }
+        if (t > INT64_MAX / 1000 || t < INT64_MIN / 1000)
+            return AVERROR(EINVAL);
         ff_read_frame_flush(pls->ctx);
-        return av_seek_frame(pls->ctx, -1, (t - pls->period_start) * 1000, flags);
+        return av_seek_frame(pls->ctx, -1, av_sat_sub64(t * 1000, pls->part_offset), flags);
     }
 
+    if (pls->n_fragments == 1 && !dry_run)
+        av_log(s, AV_LOG_VERBOSE, "single-fragment representation is not seekable; "
+               "restarting it at its fragment boundary\n");
     ff_format_io_close(pls->parent, &pls->input);
     pls->cur_seq_no = part_seq_at(pls, t);
     if (!c->is_live && !pls->n_fragments)
         pls->cur_seq_no = FFMIN(pls->cur_seq_no, FFMAX(pls->last_seq_no, pls->first_seq_no));
     else if (c->is_live && !pls->n_fragments && !pls->n_timelines)
         pls->cur_seq_no = FFMAX(pls->cur_seq_no, calc_min_seg_no(s, pls)); /* not before the time shift buffer */
-    return dry_run ? 0 : reopen_demux_for_component(s, pls);
+    return dry_run ? 0 : reopen_demux_for_component(s, pls, 0);
 }
 
 static int dash_seek(AVFormatContext *s, struct representation *pls, int64_t seek_pos_msec, int flags, int dry_run)
@@ -4449,7 +5427,7 @@ set_seq_num:
     pls->cur_timestamp = 0;
     pls->cur_seg_offset = 0;
     pls->init_sec_buf_read_offset = 0;
-    ret = dry_run ? 0 : reopen_demux_for_component(s, pls);
+    ret = dry_run ? 0 : reopen_demux_for_component(s, pls, 0);
 
     return ret;
 }
@@ -4478,7 +5456,7 @@ static int seek_representation(AVFormatContext *s, struct representation *pls,
             pls->is_restart_needed = 0;
             if (pls->n_fragments == 1) {
                 /* a single file is seeked in its demuxer, which is gone */
-                ret = reopen_demux_for_component(s, pls);
+                ret = reopen_demux_for_component(s, pls, 0);
                 if (ret < 0)
                     return ret;
             }
@@ -4495,6 +5473,7 @@ static int dash_read_seek(AVFormatContext *s, int stream_index, int64_t timestam
 {
     int ret = 0, i;
     DASHContext *c = s->priv_data;
+    struct period *target = NULL;
     int64_t seek_pos_msec = av_rescale_q_rnd(timestamp,
                                            s->streams[stream_index]->time_base,
                                            (AVRational){1, 1000},
@@ -4507,6 +5486,34 @@ static int dash_read_seek(AVFormatContext *s, int stream_index, int64_t timestam
     {
         return AVERROR(ENOSYS);
     }
+
+    if (c->multi_period) {
+        struct representation *ref = NULL;
+        int64_t t = seek_pos_msec;
+        struct representation **lists[] = { c->videos, c->audios, c->subtitles };
+        int counts[] = { c->n_videos, c->n_audios, c->n_subtitles };
+        for (int l = 0; l < 3 && !ref; l++)
+            for (int j = 0; j < counts[l] && !ref; j++)
+                for (int k = 0; k < lists[l][j]->nb_assoc_stream; k++)
+                    if (lists[l][j]->assoc_stream[k]->index == stream_index) {
+                        ref = lists[l][j];
+                        break;
+                    }
+        if (ref) {
+            t = av_sat_add64(t, ref->ts_base / 1000);
+            if (ref->n_fragments != 1 && c->first_pts_time != AV_NOPTS_VALUE)
+                t = av_sat_add64(t, c->first_pts_time / 1000);
+        }
+        for (i = 0; i < c->n_period_list; i++) {
+            struct period *p = c->period_list[i];
+            if (!target || (p->start <= t && p->start > target->start))
+                target = p;
+        }
+    }
+
+    c->pending_rep = NULL;
+    if (c->pending_packet)
+        av_packet_unref(c->pending_packet);
 
     /* Seek in discarded streams with dry_run=1 to avoid reopening them */
     for (i = 0; i < c->n_videos; i++) {
@@ -4521,8 +5528,11 @@ static int dash_read_seek(AVFormatContext *s, int stream_index, int64_t timestam
         if (!ret)
             ret = seek_representation(s, c->subtitles[i], seek_pos_msec, flags);
     }
-    if (!ret)
+    if (!ret) {
         c->cur_timestamp = av_rescale(seek_pos_msec, 90, 1);
+        if (target)
+            ret = reconcile_catalog(s, target, NULL);
+    }
 
     return ret;
 }

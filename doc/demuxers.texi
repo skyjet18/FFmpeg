@@ -289,6 +289,28 @@ By setting the discard flags on AVStreams the caller can decide
 which streams to actually receive.
 Each stream mirrors the @code{id} and @code{bandwidth} properties from the
 @code{<Representation>} as metadata keys named "id" and "variant_bitrate" respectively.
+For multi-period presentations, stream indices remain stable as representations
+change.  Stream metadata @code{dash_available} is @code{1} when the logical
+stream is present in the active Period and @code{0} otherwise.  New logical
+streams are added as needed with discard set to @code{AVDISCARD_ALL}; their
+media is opened lazily when selected.  Matching prefers the existing codec
+family among representations of the same logical track, but allows codec
+changes when needed.  Video frame-rate hints may be supplied on the
+Representation or AdaptationSet; otherwise frame rate is inferred from media.
+The stream metadata
+@code{dash_period_start} gives its current Period start in milliseconds on the
+MPD timeline, and @code{dash_generation} increases when its configuration or
+availability changes.
+For single-file Periods, timestamp mapping and seeking account for
+@code{presentationTimeOffset} in @code{SegmentBase} or @code{SegmentList}.
+
+Format metadata @code{dash_period_start} identifies the active catalog's Period,
+and @code{dash_catalog_generation} increases when that catalog changes.
+Updates are published before affected packets and set the stream and format
+metadata-updated event flags.  If selected media ends and newly available
+streams require selection, reading may return @code{AVERROR(EAGAIN)} after
+publishing the new catalog.  Applications should check the catalog metadata on
+both successful reads and @code{EAGAIN}, update discard flags, and retry.
 
 For live media fragments, transient open failures (including HTTP 404 and 5xx)
 are retried at most twice, with interruptible 400 millisecond waits. VOD,

@@ -692,6 +692,53 @@ def main():
         run(args.ffmpeg, "-y", "-f", "s16le", "-ar", "48000", "-ac", "2",
             "-i", str(audio), "-t", "3", "-c:a", "aac", "-seg_duration", "1",
             "-single_file", "1", "-f", "dash", str(root / "range.mpd"))
+        ns = {"d": "urn:mpeg:dash:schema:mpd:2011"}
+        ET.register_namespace("", ns["d"])
+        nested = ET.parse(root / "range.mpd").getroot()
+        period = nested.find("d:Period", ns)
+        period.insert(0, ET.Element(f"{{{ns['d']}}}BaseURL"))
+        period[0].text = "nested/period/"
+        adaptation = period.find("d:AdaptationSet", ns)
+        adaptation.insert(0, ET.Element(f"{{{ns['d']}}}BaseURL"))
+        adaptation[0].text = "adaptation/"
+        nested_dir = root / "nested" / "period" / "adaptation"
+        nested_dir.mkdir(parents=True)
+        for rep in adaptation.findall("d:Representation", ns):
+            name = rep.find("d:BaseURL", ns).text
+            (nested_dir / name).write_bytes((root / name).read_bytes())
+        (root / "nested.mpd").write_bytes(ET.tostring(nested))
+        vp9_dir = root / "vp9"
+        vp9_dir.mkdir()
+        frame = bytes.fromhex("924983425001f801fb0a03c0000800") + bytes(80)
+        ivf = b"DKIF" + struct.pack("<HH4sHHIIII", 0, 32, b"VP90", 64, 64, 25, 1, 100, 0)
+        ivf += b"".join(struct.pack("<IQ", len(frame), i) + frame for i in range(100))
+        (vp9_dir / "input.ivf").write_bytes(ivf)
+        run(args.ffmpeg, "-y", "-i", str(vp9_dir / "input.ivf"), "-f", "s16le",
+            "-ar", "48000", "-ac", "2", "-i", str(audio), "-map", "0:v", "-map", "1:a",
+            "-c:v", "copy", "-c:a", "opus", "-strict", "-2", "-t", "4",
+            "-color_trc", "smpte2084", "-color_primaries", "bt2020", "-colorspace", "bt2020nc",
+            "-adaptation_sets", "id=0,streams=v id=1,streams=a",
+            "-seg_duration", "1", "-dash_segment_type", "webm", "-f", "dash",
+            str(vp9_dir / "hint.mpd"))
+        for init in vp9_dir.glob("init*"):
+            data = init.read_bytes()
+            at = data.find(b"\x23\xe3\x83")
+            if at >= 0:
+                assert data[at + 3] & 0x80
+                length = 4 + (data[at + 3] & 0x7f)
+                data = (data[:at] + bytes([0xec, 0x80 | (length - 2)]) +
+                        bytes(length - 2) + data[at + length:])
+            init.write_bytes(data)
+        vp9_mpd = ET.parse(vp9_dir / "hint.mpd").getroot()
+        for node in vp9_mpd.iter():
+            node.attrib.pop("frameRate", None)
+        representation = vp9_mpd.find(".//d:Representation", ns)
+        representation.set("frameRate", "25")
+        (vp9_dir / "hint.mpd").write_bytes(ET.tostring(vp9_mpd))
+        representation.attrib.pop("frameRate")
+        (vp9_dir / "no-hint.mpd").write_bytes(ET.tostring(vp9_mpd))
+        vp9_mpd.find(".//d:AdaptationSet", ns).set("frameRate", "25")
+        (vp9_dir / "adaptation-hint.mpd").write_bytes(ET.tostring(vp9_mpd))
         video = root / "video.raw"
         video.write_bytes(bytes([96]) * (16 * 16 * 3 // 2 * 25))
         raw_video = ("-f", "rawvideo", "-pixel_format", "yuv420p",
@@ -703,6 +750,102 @@ def main():
             "-c:v", "mpeg2video", "-g", "12", "-bf", "2",
             "-seg_duration", "1", "-single_file", "1", "-f", "dash",
             str(root / "single.mpd"))
+        period_seek = ET.Element(f"{{{ns['d']}}}MPD", type="static",
+                                 profiles="urn:mpeg:dash:profile:isoff-on-demand:2011",
+                                 mediaPresentationDuration="PT16S", minBufferTime="PT1S")
+        for number, (start, duration) in enumerate(((0, 4), (4, 12))):
+            name = f"seek-single-period-{number}.mp4"
+            run(args.ffmpeg, "-y", "-stream_loop", "-1", "-f", "s16le",
+                "-ar", "48000", "-ac", "2", "-i", str(audio), "-t", str(duration),
+                "-c:a", "aac", str(root / name))
+            period = ET.SubElement(period_seek, f"{{{ns['d']}}}Period",
+                                   start=f"PT{start}S", duration=f"PT{duration}S")
+            adaptation = ET.SubElement(period, f"{{{ns['d']}}}AdaptationSet",
+                                       contentType="audio", lang="en")
+            rep = ET.SubElement(adaptation, f"{{{ns['d']}}}Representation",
+                                id=f"audio-{number}", mimeType="audio/mp4", bandwidth="128000")
+            ET.SubElement(rep, f"{{{ns['d']}}}BaseURL").text = name
+            name = f"seek-single-period-video-{number}.mp4"
+            run(args.ffmpeg, "-y", "-stream_loop", "-1", *raw_video, "-t", str(duration),
+                "-c:v", "mpeg4", "-bf", "0", "-g", "25", str(root / name))
+            adaptation = ET.SubElement(period, f"{{{ns['d']}}}AdaptationSet",
+                                       contentType="video")
+            rep = ET.SubElement(adaptation, f"{{{ns['d']}}}Representation",
+                                id=f"video-{number}", mimeType="video/mp4", bandwidth="128000")
+            ET.SubElement(rep, f"{{{ns['d']}}}BaseURL").text = name
+        (root / "seek-single-period.mpd").write_bytes(ET.tostring(period_seek))
+        run(args.ffmpeg, "-y", "-f", "lavfi", "-i", "testsrc2=size=16x16:rate=25",
+            "-t", "12", "-c:v", "mpeg4", "-bf", "0", "-g", "25",
+            str(root / "seek-pto-reference-video.mp4"))
+        for kind in ("audio", "video"):
+            source = root / (f"seek-single-period-1.mp4" if kind == "audio"
+                             else "seek-pto-reference-video.mp4")
+            run(args.ffmpeg, "-y", "-i", str(source), "-c", "copy",
+                "-output_ts_offset", "5", str(root / f"seek-pto-{kind}.mp4"))
+        reference = ET.fromstring(ET.tostring(period_seek))
+        reference.findall("d:Period", ns)[1].find(
+            "d:AdaptationSet[@contentType='video']/d:Representation/d:BaseURL", ns
+        ).text = "seek-pto-reference-video.mp4"
+        (root / "seek-pto-reference.mpd").write_bytes(ET.tostring(reference))
+        levels = ("period", "adaptation", "representation", "default-timescale",
+                  "override", "list", "list-adaptation", "list-period")
+        for level in levels:
+            pto = ET.fromstring(ET.tostring(period_seek))
+            period = pto.findall("d:Period", ns)[1]
+            for adaptation in period.findall("d:AdaptationSet", ns):
+                rep = adaptation.find("d:Representation", ns)
+                media = f"seek-pto-{adaptation.get('contentType')}.mp4"
+                if level.startswith("list"):
+                    rep.remove(rep.find("d:BaseURL", ns))
+                    segments = ET.SubElement(rep, f"{{{ns['d']}}}SegmentList")
+                    if level == "list":
+                        segments.set("timescale", "1000")
+                        segments.set("presentationTimeOffset", "5000")
+                    elif level == "list-adaptation":
+                        adaptation.insert(0, ET.Element(f"{{{ns['d']}}}SegmentList",
+                                                       timescale="1000", presentationTimeOffset="5000"))
+                    ET.SubElement(segments, f"{{{ns['d']}}}SegmentURL", media=media)
+                else:
+                    rep.find("d:BaseURL", ns).text = media
+                if level in ("adaptation", "representation"):
+                    parent = adaptation if level == "adaptation" else rep
+                    parent.insert(0, ET.Element(f"{{{ns['d']}}}SegmentBase",
+                                                timescale="1000", presentationTimeOffset="5000"))
+                elif level == "default-timescale":
+                    ET.SubElement(rep, f"{{{ns['d']}}}SegmentBase", presentationTimeOffset="5")
+                elif level == "override":
+                    adaptation.insert(0, ET.Element(f"{{{ns['d']}}}SegmentBase",
+                                                    presentationTimeOffset="7000"))
+                    ET.SubElement(rep, f"{{{ns['d']}}}SegmentBase",
+                                  presentationTimeOffset="5000")
+            if level in ("period", "override"):
+                period.insert(0, ET.Element(f"{{{ns['d']}}}SegmentBase", timescale="1000",
+                                            presentationTimeOffset="9000" if level == "override" else "5000"))
+            elif level == "list-period":
+                period.insert(0, ET.Element(f"{{{ns['d']}}}SegmentList",
+                                            timescale="1000", presentationTimeOffset="5000"))
+            (root / f"seek-pto-{level}.mpd").write_bytes(ET.tostring(pto))
+        fallback = ET.Element(f"{{{ns['d']}}}MPD", type="static",
+                              profiles="urn:mpeg:dash:profile:isoff-on-demand:2011",
+                              mediaPresentationDuration="PT16S", minBufferTime="PT1S")
+        for number, (start, duration) in enumerate(((0, 4), (4, 12))):
+            directory = root / f"seek-init-period-{number}"
+            directory.mkdir()
+            run(args.ffmpeg, "-y", "-i", str(root / f"seek-single-period-{number}.mp4"),
+                "-c", "copy", "-use_template", "0", "-use_timeline", "0",
+                "-seg_duration", "30", "-f", "dash", str(directory / "manifest.mpd"))
+            period = ET.parse(directory / "manifest.mpd").getroot().find("d:Period", ns)
+            period.set("start", f"PT{start}S")
+            period.set("duration", f"PT{duration}S")
+            segments = period.findall(".//d:SegmentURL", ns)
+            assert len(segments) == 1
+            for node in period.iter():
+                for attribute in ("sourceURL", "media"):
+                    value = node.get(attribute)
+                    if value:
+                        node.set(attribute, f"{directory.name}/{value}")
+            fallback.append(period)
+        (root / "seek-init-period.mpd").write_bytes(ET.tostring(fallback))
         run(args.ffmpeg, "-y", "-f", "s16le", "-ar", "48000", "-ac", "2",
             "-i", str(audio), *raw_video, "-map", "0:a", "-map", "1:v",
             "-t", "1", "-c:a", "aac", "-c:v", "mpeg2video",
@@ -714,8 +857,193 @@ def main():
             "#EXT-X-DISCONTINUITY\n#EXTINF:1,\nad.ts\n"
             "#EXT-X-DISCONTINUITY\n#EXTINF:1,\nav.ts\n#EXT-X-ENDLIST\n",
             encoding="ascii")
-        ns = {"d": "urn:mpeg:dash:schema:mpd:2011"}
-        ET.register_namespace("", ns["d"])
+        config_mpd = ET.Element(f"{{{ns['d']}}}MPD", type="static",
+                                profiles="urn:mpeg:dash:profile:isoff-on-demand:2011",
+                                mediaPresentationDuration="PT4S", minBufferTime="PT1S")
+        for index, (codec, channels) in enumerate(
+                (("aac", 2), ("ac3", 2), ("eac3", 2), ("aac", 1))):
+            name = f"config-{index}.mp4"
+            run(args.ffmpeg, "-y", "-f", "s16le", "-ar", "48000", "-ac", "2",
+                "-i", str(audio), "-t", "1", "-ac", str(channels), "-c:a", codec,
+                str(root / name))
+            period = ET.SubElement(config_mpd, f"{{{ns['d']}}}Period",
+                                   start=f"PT{index}S", duration="PT1S")
+            adaptation = ET.SubElement(period, f"{{{ns['d']}}}AdaptationSet",
+                                       contentType="audio", lang="en")
+            ET.SubElement(adaptation, f"{{{ns['d']}}}Role",
+                          schemeIdUri="urn:mpeg:dash:role:2011", value="main")
+            rep = ET.SubElement(adaptation, f"{{{ns['d']}}}Representation",
+                                id=f"audio-{index}", mimeType="audio/mp4", bandwidth="128000")
+            ET.SubElement(rep, f"{{{ns['d']}}}BaseURL").text = name
+        (root / "config.mpd").write_bytes(ET.tostring(config_mpd))
+        for source, name in ((0, "live-mixed-aac.mp4"),
+                             (1, "live-mixed-ac3.mp4"),
+                             (2, "live-mixed-cs.mp4")):
+            (root / name).write_bytes((root / f"config-{source}.mp4").read_bytes())
+        mixed_initial = ET.fromstring(ET.tostring(config_mpd))
+        for period in mixed_initial.findall("d:Period", ns)[1:]:
+            mixed_initial.remove(period)
+        mixed_initial.set("type", "dynamic")
+        mixed_initial.set("startover", "1")
+        mixed_initial.set("timeShiftBufferDepth", "PT100S")
+        mixed_initial.set("minimumUpdatePeriod", "PT1000S")
+        mixed_initial.set("availabilityStartTime", time.strftime(
+            "%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 5)))
+        mixed_initial.attrib.pop("mediaPresentationDuration", None)
+        mixed_initial.find("d:Period", ns).set("duration", "PT60S")
+        rep = mixed_initial.find(".//d:Representation", ns)
+        rep.set("codecs", "mp4a.40.2")
+        rep.find("d:BaseURL", ns).text = "live-mixed-aac.mp4"
+        mixed_changed = ET.fromstring(ET.tostring(mixed_initial))
+        future = ET.fromstring(ET.tostring(config_mpd.findall("d:Period", ns)[1]))
+        future.set("start", "PT60S")
+        rep = future.find(".//d:Representation", ns)
+        rep.set("codecs", "ac-3")
+        rep.find("d:BaseURL", ns).text = "live-mixed-ac3.mp4"
+        adaptation = ET.SubElement(future, f"{{{ns['d']}}}AdaptationSet",
+                                   contentType="audio", lang="cs", audioSamplingRate="48000")
+        rep = ET.SubElement(adaptation, f"{{{ns['d']}}}Representation",
+                            id="future-cs", mimeType="audio/mp4", codecs="ec-3",
+                            bandwidth="128000")
+        ET.SubElement(rep, f"{{{ns['d']}}}BaseURL").text = "live-mixed-cs.mp4"
+        mixed_changed.append(future)
+        mixed_versions = [ET.tostring(mixed_initial), ET.tostring(mixed_changed)]
+        nested_config = ET.fromstring(ET.tostring(config_mpd))
+        for index, period in enumerate(nested_config.findall("d:Period", ns)):
+            period.insert(0, ET.Element(f"{{{ns['d']}}}BaseURL"))
+            period[0].text = f"config-period-{index}/"
+            directory = root / period[0].text
+            directory.mkdir()
+            name = f"config-{index}.mp4"
+            (directory / name).write_bytes((root / name).read_bytes())
+        (root / "nested-config.mpd").write_bytes(ET.tostring(nested_config))
+        codec_catalog = ET.Element(f"{{{ns['d']}}}MPD", type="static",
+                                   profiles="urn:mpeg:dash:profile:isoff-on-demand:2011",
+                                   mediaPresentationDuration="PT3S", minBufferTime="PT1S")
+        for index, entries in enumerate((
+                (("aac", 0, "mp4a.40.2", 64000), ("ac3", 1, "ac-3", 128000)),
+                (("ac3", 1, "ac-3", 64000), ("aac", 0, "mp4a.40.2", 192000)),
+                (("eac3-low", 2, "ec-3", 64000), ("eac3-high", 2, "ec-3", 192000)))):
+            period = ET.SubElement(codec_catalog, f"{{{ns['d']}}}Period",
+                                   start=f"PT{index}S", duration="PT1S")
+            adaptation = ET.SubElement(period, f"{{{ns['d']}}}AdaptationSet",
+                                       contentType="audio", lang="en")
+            for name, media, codec, bandwidth in entries:
+                rep = ET.SubElement(adaptation, f"{{{ns['d']}}}Representation",
+                                    id=name, mimeType="audio/mp4", codecs=codec,
+                                    bandwidth=str(bandwidth))
+                ET.SubElement(rep, f"{{{ns['d']}}}BaseURL").text = f"config-{media}.mp4"
+        (root / "codec-catalog.mpd").write_bytes(ET.tostring(codec_catalog))
+        run(args.ffmpeg, "-y", *raw_video, "-c:v", "mpeg2video", "-g", "1",
+            str(root / "config-video.mp4"))
+        missing_mpd = ET.Element(f"{{{ns['d']}}}MPD", type="static",
+                                 profiles="urn:mpeg:dash:profile:isoff-on-demand:2011",
+                                 mediaPresentationDuration="PT3S", minBufferTime="PT1S")
+        for index in range(3):
+            period = ET.SubElement(missing_mpd, f"{{{ns['d']}}}Period",
+                                   start=f"PT{index}S", duration="PT1S")
+            for kind, filename in (("video", "config-video.mp4"), ("audio", "config-0.mp4")):
+                if kind == "audio" and index == 1:
+                    continue
+                attrs = {"contentType": kind}
+                if kind == "audio":
+                    attrs["lang"] = "en"
+                adaptation = ET.SubElement(period, f"{{{ns['d']}}}AdaptationSet", attrs)
+                rep = ET.SubElement(adaptation, f"{{{ns['d']}}}Representation",
+                                    id=kind, mimeType=f"{kind}/mp4", bandwidth="128000")
+                ET.SubElement(rep, f"{{{ns['d']}}}BaseURL").text = filename
+        (root / "seek-gap.mpd").write_bytes(ET.tostring(missing_mpd))
+        catalog_mpd = ET.Element(f"{{{ns['d']}}}MPD", type="static",
+                                 profiles="urn:mpeg:dash:profile:isoff-on-demand:2011",
+                                 mediaPresentationDuration="PT5S", minBufferTime="PT1S")
+        for name in ("en", "cs-low", "cs-high", "sk", "pt"):
+            (root / f"catalog-{name}.mp4").write_bytes((root / "config-0.mp4").read_bytes())
+        catalogs = (("en",), ("cs-low", "cs-high", "sk", "en"),
+                    ("cs-low", "cs-high", "sk", "en"), ("pt",),
+                    ("cs-low", "cs-high", "sk", "en"))
+        for index, tracks in enumerate(catalogs):
+            period = ET.SubElement(catalog_mpd, f"{{{ns['d']}}}Period",
+                                   start=f"PT{index}S", duration="PT1S")
+            adaptation = ET.SubElement(period, f"{{{ns['d']}}}AdaptationSet", contentType="video")
+            rep = ET.SubElement(adaptation, f"{{{ns['d']}}}Representation",
+                                id="video", mimeType="video/mp4", bandwidth="128000")
+            ET.SubElement(rep, f"{{{ns['d']}}}BaseURL").text = "config-video.mp4"
+            for name in tracks:
+                lang = name.split("-")[0]
+                adaptation = ET.SubElement(period, f"{{{ns['d']}}}AdaptationSet",
+                                           contentType="audio", lang=lang, audioSamplingRate="48000")
+                ET.SubElement(adaptation, f"{{{ns['d']}}}Role",
+                              schemeIdUri="urn:mpeg:dash:role:2011", value="main")
+                rep = ET.SubElement(adaptation, f"{{{ns['d']}}}Representation",
+                                    id="cs-high" if name == "cs-high" else "shared",
+                                    mimeType="audio/mp4", codecs="mp4a.40.2",
+                                    bandwidth="192000" if name == "cs-high" else "128000")
+                ET.SubElement(rep, f"{{{ns['d']}}}BaseURL").text = f"catalog-{name}.mp4"
+        (root / "catalog.mpd").write_bytes(ET.tostring(catalog_mpd))
+        empty_mpd = ET.Element(f"{{{ns['d']}}}MPD", type="static",
+                               profiles="urn:mpeg:dash:profile:isoff-on-demand:2011",
+                               mediaPresentationDuration="PT3S", minBufferTime="PT1S")
+        for index, lang in enumerate(("en", "pt", "en")):
+            period = ET.SubElement(empty_mpd, f"{{{ns['d']}}}Period",
+                                   start=f"PT{index}S", duration="PT1S")
+            adaptation = ET.SubElement(period, f"{{{ns['d']}}}AdaptationSet",
+                                       contentType="audio", lang=lang, audioSamplingRate="48000")
+            rep = ET.SubElement(adaptation, f"{{{ns['d']}}}Representation",
+                                id="audio", mimeType="audio/mp4", codecs="mp4a.40.2",
+                                bandwidth="128000")
+            ET.SubElement(rep, f"{{{ns['d']}}}BaseURL").text = f"catalog-{lang}.mp4"
+        (root / "catalog-empty.mpd").write_bytes(ET.tostring(empty_mpd))
+        return_mpd = ET.Element(f"{{{ns['d']}}}MPD", type="static",
+                                profiles="urn:mpeg:dash:profile:isoff-live:2011",
+                                mediaPresentationDuration="PT3S", minBufferTime="PT0.1S")
+        for index, lang in enumerate(("en", "cs", "en")):
+            directory = root / f"return-{index}"
+            directory.mkdir()
+            run(args.ffmpeg, "-y", *raw_video, "-f", "s16le", "-ar", "48000", "-ac", "2",
+                "-i", str(audio), "-map", "0:v", "-map", "1:a", "-metadata:s:a:0", f"language={lang}",
+                "-t", "1", "-c:v", "mpeg2video", "-g", "12", "-bf", "0",
+                "-c:a", "aac" if index == 0 else "eac3",
+                "-adaptation_sets", "id=0,streams=v id=1,streams=a", "-seg_duration", "0.48",
+                "-use_template", "1", "-use_timeline", "1", "-f", "dash", str(directory / "manifest.mpd"))
+            period = ET.parse(directory / "manifest.mpd").getroot().find("d:Period", ns)
+            period.set("start", f"PT{index}S")
+            period.set("duration", "PT1S")
+            for node in period.iter():
+                for attribute in ("media", "initialization", "sourceURL"):
+                    value = node.get(attribute)
+                    if value:
+                        node.set(attribute, f"return-{index}/{value}")
+            return_mpd.append(period)
+        (root / "catalog-return.mpd").write_bytes(ET.tostring(return_mpd))
+        same_mpd = ET.fromstring(ET.tostring(return_mpd))
+        for adaptation in same_mpd.findall(".//d:AdaptationSet[@contentType='audio']", ns):
+            adaptation.set("lang", "en")
+        (root / "catalog-same.mpd").write_bytes(ET.tostring(same_mpd))
+        live0 = ET.fromstring(ET.tostring(catalog_mpd))
+        live_periods = live0.findall("d:Period", ns)
+        for period in live_periods[1:]:
+            live0.remove(period)
+        live0.set("type", "dynamic")
+        live0.set("startover", "1")
+        live0.set("timeShiftBufferDepth", "PT100S")
+        live0.set("minimumUpdatePeriod", "PT0S")
+        live0.set("availabilityStartTime", time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 10)))
+        live1 = ET.fromstring(ET.tostring(live0))
+        live1.find("d:Period", ns).append(ET.fromstring(ET.tostring(
+            catalog_mpd.findall("d:Period", ns)[1].findall("d:AdaptationSet", ns)[1])))
+        live3 = ET.fromstring(ET.tostring(live1))
+        future = ET.fromstring(ET.tostring(catalog_mpd.findall("d:Period", ns)[3]))
+        future.set("start", "PT1S")
+        live3.append(future)
+        live4 = ET.fromstring(ET.tostring(live3))
+        first = live4.find("d:Period", ns)
+        first.remove(next(a for a in first.findall("d:AdaptationSet", ns) if a.get("lang") == "cs"))
+        live5 = ET.fromstring(ET.tostring(live4))
+        live5.remove(live5.find("d:Period", ns))
+        live6 = ET.fromstring(ET.tostring(live5))
+        live6.set("type", "static")
+        live6.set("mediaPresentationDuration", "PT2S")
+        live_catalogs = [ET.tostring(m) for m in (live0, live1, live1, live3, live4, live5, live6)]
         single = ET.parse(root / "single.mpd").getroot()
         for representation in single.findall(".//d:Representation", ns):
             segments = representation.find("d:SegmentList", ns)
@@ -770,6 +1098,10 @@ def main():
                     status = 403
                 elif self.path == "/manifest.mpd":
                     payload = initial if attempts[self.path] == 1 else rotated
+                elif self.path == "/catalog-live.mpd":
+                    payload = live_catalogs[min(attempts[self.path] - 1, len(live_catalogs) - 1)]
+                elif self.path == "/mixed-codec-live.mpd":
+                    payload = mixed_versions[min(attempts[self.path] - 1, 1)]
                 else:
                     if slow_representation and self.path == "/init-stream1.m4s":
                         time.sleep(1.1)
@@ -816,6 +1148,88 @@ def main():
         thread.start()
         base = f"http://127.0.0.1:{server.server_port}"
         try:
+            output = run(args.driver, "mixed-codec-refresh", base + "/mixed-codec-live.mpd")
+            assert "result=0" in output and attempts["/mixed-codec-live.mpd"] >= 4, output
+            assert attempts["/live-mixed-ac3.mp4"] and not attempts["/live-mixed-cs.mp4"], requests
+            print("PASS DASH mixed-codec live refresh: no early catalog, correct transition, stable repeat")
+            output = run(args.driver, "catalog-refresh", base + "/catalog-live.mpd")
+            assert "result=0" in output, output
+            assert not attempts["/catalog-cs-low.mp4"] and not attempts["/catalog-pt.mp4"], requests
+            print("PASS DASH live catalog: refresh, future announcement, expiry, seek and completion")
+            output = run(args.driver, "catalog", base + "/catalog.mpd")
+            assert len(re.findall(r"catalog=\d+ generation=\d+ streams=\d+", output)) == 5, output
+            assert not attempts["/catalog-cs-low.mp4"] and not attempts["/catalog-sk.mp4"], requests
+            print("PASS DASH catalog: new, missing and returning languages and distinct bitrates")
+            output = run(args.driver, "catalog-seek", base + "/catalog.mpd")
+            assert "result=0" in output, output
+            print("PASS DASH catalog: forward/backward seeks retain logical stream indices")
+            output = run(args.driver, "single-file-period-seek", base + "/seek-single-period.mpd")
+            assert "result=0" in output, output
+            print("PASS DASH single-file periods: forward/backward seeks reach target timestamps")
+            reference = run(args.driver, "single-file-period-seek", base + "/seek-pto-reference.mpd")
+            reference_checksums = re.findall(r"target=(\d+) type=1 first=\d+ checksum=(\d+)", reference)
+            assert len(reference_checksums) == 3, reference
+            reference_frames = {}
+            for kind in ("v", "a"):
+                frames = run(args.ffmpeg, "-i", base + "/seek-pto-reference.mpd",
+                             "-map", f"0:{kind}", "-c", "copy", "-f", "framecrc", "-")
+                reference_frames[kind] = [line.split(",")[:6] for line in frames.splitlines()
+                                          if line and not line.startswith("#")]
+            for level in levels:
+                output = run(args.driver, "single-file-period-seek",
+                             base + f"/seek-pto-{level}.mpd")
+                assert "result=0" in output, output
+                assert re.findall(r"target=(\d+) type=1 first=\d+ checksum=(\d+)", output) == \
+                    reference_checksums, output
+                for kind in ("v", "a"):
+                    frames = run(args.ffmpeg, "-i", base + f"/seek-pto-{level}.mpd",
+                                 "-map", f"0:{kind}", "-c", "copy", "-f", "framecrc", "-")
+                    actual = [line.split(",")[:6] for line in frames.splitlines()
+                              if line and not line.startswith("#")]
+                    expected = reference_frames[kind]
+                    assert actual == expected, (level, kind, len(actual), len(expected),
+                                                next(((a, b) for a, b in zip(actual, expected) if a != b), None))
+            print("PASS DASH single-file periods: inherited presentation-time offsets")
+            output = run(args.driver, "single-file-period-fallback", base + "/seek-init-period.mpd")
+            assert "result=0" in output, output
+            print("PASS DASH periods with separate initialization: seeks restart at fragment boundary")
+            output = run(args.driver, "catalog-empty", base + "/catalog-empty.mpd")
+            assert "result=0" in output, output
+            print("PASS DASH audio-only catalog: EAGAIN exposes fallback without early media fetch")
+            output = run(args.driver, "catalog-return", base + "/catalog-return.mpd")
+            assert "result=0" in output, output
+            print("PASS DASH returning audio track: no stale parser-buffered frame")
+            output = run(args.driver, "catalog-same", base + "/catalog-same.mpd")
+            assert "result=0" in output, output
+            print("PASS DASH reused audio track: no repeated fragment timestamps")
+            output = run(args.driver, "seek-missing", base + "/seek-gap.mpd")
+            assert "result=0" in output, output
+            print("PASS DASH seek: missing language is not substituted, later seek restores it")
+            output = run(args.driver, "probe-config", base + "/config.mpd")
+            assert "result=0" in output, output
+            output = run(args.driver, "probe-seek", base + "/config.mpd")
+            assert "result=0" in output, output
+            print("PASS DASH probing: buffered packets precede period configuration update")
+            output = run(args.driver, "config", base + "/config.mpd")
+            configs = re.findall(r"codec=(\w+) generation=(\d+) rate=(\d+) channels=(\d+) "
+                                 r"period=(\d+) id=([\w-]+) role=(\w+) default=(\d+)", output)
+            changes = [item for i, item in enumerate(configs) if not i or item != configs[i - 1]]
+            assert changes == [("aac", "0", "48000", "2", "0", "audio-0", "main", "1"),
+                               ("ac3", "1", "48000", "2", "1000", "audio-1", "main", "1"),
+                               ("eac3", "2", "48000", "2", "2000", "audio-2", "main", "1"),
+                               ("aac", "3", "48000", "1", "3000", "audio-3", "main", "1")], changes
+            print("PASS DASH codec configurations: AAC -> AC-3 -> E-AC-3 -> mono AAC")
+            output = run(args.driver, "config", base + "/nested-config.mpd")
+            assert "period=3000" in output, output
+            assert all(attempts[f"/config-period-{i}/config-{i}.mp4"] for i in range(4)), requests
+            print("PASS DASH multi-period relative BaseURLs")
+            output = run(args.driver, "codec-catalog", base + "/codec-catalog.mpd")
+            assert "result=0" in output, output
+            print("PASS DASH codec preference, bitrate-order reversal and forced codec changes")
+            for manifest in ("hint.mpd", "adaptation-hint.mpd", "no-hint.mpd"):
+                output = run(args.driver, "frame-rate", base + "/vp9/" + manifest)
+                assert "result=0" in output, output
+            print("PASS DASH WebM frame-rate probing with and without MPD hint")
             output = run(args.driver, "switch", base + "/single.mpd")
             starts = re.findall(r"stage=(\d+) type=(\d+) first_us=(-?\d+)", output)
             assert len(starts) == 10, output
@@ -863,6 +1277,13 @@ def main():
             assert len(ranges) >= 3 and all(ranges), requests
             assert len(set(ranges)) >= 3, ranges
             print("PASS single-file DASH: distinct initialization and media byte ranges")
+            output = run(args.driver, "manifest", base + "/nested.mpd")
+            assert "packet=" in output, output
+            nested_ranges = [header for path, header in requests
+                             if path == "/nested/period/adaptation/range-stream0.mp4"]
+            assert len(nested_ranges) >= 3 and all(nested_ranges), requests
+            assert len(set(nested_ranges)) >= 3, nested_ranges
+            print("PASS DASH nested Period/AdaptationSet/Representation BaseURLs with byte ranges")
             output = run(args.driver, "manifest", base + "/transition.m3u8")
             packets = re.findall(r"packet=(\d+) type=(\d+) pts=(-?\d+)", output)
             audio_streams = {stream for stream, kind, _ in packets if kind == "1"}
