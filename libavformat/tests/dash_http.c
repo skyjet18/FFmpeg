@@ -370,6 +370,57 @@ static int catalog_refresh_test(AVFormatContext **ps, const char *url)
     return 0;
 }
 
+/* An advert Period and the programme after it. The first reload has no
+ * duration any more and gives both Periods the same start, the second one
+ * has the right start of the programme. */
+static int ad_break_test(AVFormatContext **ps, const char *url)
+{
+    AVFormatContext *s;
+    DASHContext *c;
+    AVPacket *pkt = av_packet_alloc();
+    int packets = 0, ret;
+    double last = 0;
+
+    av_assert0(pkt);
+    ret = avformat_open_input(ps, url, NULL, NULL);
+    if (ret < 0)
+        goto end;
+    s = *ps;
+    c = s->priv_data;
+    av_assert0(c->is_live && c->multi_period);
+    ret = av_read_frame(s, pkt);
+    if (ret < 0)
+        goto end;
+    av_packet_unref(pkt);
+    for (int step = 0; step < 2; step++) {
+        double until = step ? 8.5 : 3;
+
+        c->playlist_load_time = 0;
+        ret = refresh_manifest(s);
+        printf("reload=%d result=%d\n", step + 1, ret);
+        if (ret < 0)
+            goto end;
+        while (last < until) {
+            double t;
+
+            ret = av_read_frame(s, pkt);
+            if (ret < 0)
+                goto end;
+            t = pkt->pts * av_q2d(s->streams[pkt->stream_index]->time_base);
+            av_packet_unref(pkt);
+            /* no gap: neither in the advert nor on the way out of it */
+            av_assert0(t < last + 0.2);
+            last = FFMAX(last, t);
+            packets++;
+        }
+    }
+    printf("packets=%d last=%.3f result=0\n", packets, last);
+    ret = 0;
+end:
+    av_packet_free(&pkt);
+    return ret;
+}
+
 static int mixed_codec_refresh_test(AVFormatContext **ps, const char *url)
 {
     AVFormatContext *s;
@@ -1005,6 +1056,11 @@ int main(int argc, char **argv)
     } else if (!strcmp(argv[1], "single-file-period-fallback")) {
         deadline = av_gettime_relative() + 15000000;
         ret = single_file_period_fallback_test(&s, argv[2]);
+        avformat_close_input(&s);
+        return ret < 0;
+    } else if (!strcmp(argv[1], "ad-break")) {
+        deadline = av_gettime_relative() + 15000000;
+        ret = ad_break_test(&s, argv[2]);
         avformat_close_input(&s);
         return ret < 0;
     } else if (!strcmp(argv[1], "catalog-refresh")) {

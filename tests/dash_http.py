@@ -1046,6 +1046,25 @@ def main():
         live6.set("type", "static")
         live6.set("mediaPresentationDuration", "PT2S")
         live_catalogs = [ET.tostring(m) for m in (live0, live1, live1, live3, live4, live5, live6)]
+        ad_versions = []
+        for ad, programme in (({"start": "PT0S", "duration": "PT8S"}, "PT8S"),
+                              ({"start": "PT0S"}, "PT0S"), ({"start": "PT0S"}, "PT8S")):
+            ad_mpd = ET.parse(root / "static.mpd").getroot()
+            for name in ("startover", "timeShiftBufferDepth", "minimumUpdatePeriod"):
+                ad_mpd.set(name, live0.get(name))
+            ad_mpd.set("type", "dynamic")
+            ad_mpd.set("availabilityStartTime",
+                       time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 60)))
+            ad_mpd.attrib.pop("mediaPresentationDuration", None)
+            first = ad_mpd.find("d:Period", ns)
+            second = ET.fromstring(ET.tostring(first))
+            for name in ("start", "duration"):
+                first.attrib.pop(name, None)
+                second.attrib.pop(name, None)
+            first.attrib.update(ad, id="ad")
+            second.attrib.update(start=programme, id="programme")
+            ad_mpd.append(second)
+            ad_versions.append(ET.tostring(ad_mpd))
         single = ET.parse(root / "single.mpd").getroot()
         for representation in single.findall(".//d:Representation", ns):
             segments = representation.find("d:SegmentList", ns)
@@ -1102,6 +1121,8 @@ def main():
                     payload = initial if attempts[self.path] == 1 else rotated
                 elif self.path == "/catalog-live.mpd":
                     payload = live_catalogs[min(attempts[self.path] - 1, len(live_catalogs) - 1)]
+                elif self.path == "/ad-break.mpd":
+                    payload = ad_versions[min(attempts[self.path] - 1, len(ad_versions) - 1)]
                 elif self.path == "/mixed-codec-live.mpd":
                     payload = mixed_versions[min(attempts[self.path] - 1, 1)]
                 else:
@@ -1154,6 +1175,9 @@ def main():
             assert "result=0" in output and attempts["/mixed-codec-live.mpd"] >= 4, output
             assert attempts["/live-mixed-ac3.mp4"] and not attempts["/live-mixed-cs.mp4"], requests
             print("PASS DASH mixed-codec live refresh: no early catalog, correct transition, stable repeat")
+            output = run(args.driver, "ad-break", base + "/ad-break.mpd")
+            assert "result=0" in output and "last=8." in output, output
+            print("PASS DASH live advert break: audio without a gap, reloads with other Period lengths")
             output = run(args.driver, "catalog-refresh", base + "/catalog-live.mpd")
             assert "result=0" in output, output
             assert not attempts["/catalog-cs-low.mp4"] and not attempts["/catalog-pt.mp4"], requests

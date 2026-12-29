@@ -335,6 +335,100 @@ static void test_live_to_static(void)
     av_freep(&c.base_url);
 }
 
+/* A live presentation with an advert break. */
+#define PERIOD(attributes) "<Period " attributes ">" MPD_AUDIO("1", "0") "</Period>\n"
+#define AD_MPD(periods) MPD_HEAD("type=\"dynamic\" minimumUpdatePeriod=\"PT4S\"") periods "</MPD>\n"
+
+static int refresh_with(AVFormatContext *s, const char *text)
+{
+    DASHContext *c = s->priv_data;
+
+    c->playlist_load_time = 0;
+    mpd_text = text;
+    return refresh_manifest(s);
+}
+
+/* 1 if an audio packet at this time (in seconds) is dropped */
+static int audio_dropped(AVFormatContext *s, struct representation *audio, int64_t seconds)
+{
+    AVPacket *pkt = av_packet_alloc();
+    int ret;
+
+    av_assert0(pkt);
+    pkt->pts = pkt->dts = seconds * 1000;
+    pkt->duration = 20;
+    ret = multi_period_packet(s, audio, pkt);
+    av_packet_free(&pkt);
+    return ret;
+}
+
+static void test_live_ad_break(void)
+{
+    AVIOInterruptCB interrupt = {.callback = test_interrupt};
+    DASHContext c = {.video_rep_index = -1, .audio_rep_index = -1,
+                     .interrupt_callback = &interrupt, .live_start_time = AV_NOPTS_VALUE};
+    AVFormatContext s = {.priv_data = &c, .io_open = mpd_io_open, .io_close2 = test_io_close,
+                         .url = (char *)"http://localhost/live.mpd"};
+    AVCodecParameters par = {.codec_type = AVMEDIA_TYPE_AUDIO};
+    AVStream stream = {.time_base = {1, 1000}, .codecpar = &par};
+    AVStream *streams[] = {&stream};
+    AVFormatContext sub = {.nb_streams = 1, .streams = streams};
+    struct representation *audio;
+
+    /* the advert Period of 30 s and the one after it, which is read */
+    mpd_text = AD_MPD(PERIOD("id=\"ad\" start=\"PT0S\" duration=\"PT30S\"")
+                      PERIOD("id=\"p1\" start=\"PT30S\""));
+    av_assert0(!parse_manifest(&s, s.url, NULL));
+    av_assert0(c.is_live && c.multi_period && c.n_period_list == 2);
+    FFSWAP(struct representation **, c.audios, c.period_list[1]->audios);
+    FFSWAP(int, c.n_audios, c.period_list[1]->n_audios);
+    av_assert0(c.n_audios == 1);
+    audio = c.audios[0];
+    av_assert0(audio->period_start == 30000 && audio->period_duration == -1);
+    audio->type = AVMEDIA_TYPE_AUDIO;
+    audio->part_checked = audio->part_trusted = 1;
+    audio->ctx = &sub;
+    audio->assoc_stream = streams;
+    audio->nb_assoc_stream = 1;
+
+    /* The advert Period has left the manifest: the Periods without a
+     * duration, and shorter ones, are read all the same. */
+    av_assert0(!refresh_with(&s, AD_MPD(PERIOD("id=\"p1\" start=\"PT30S\"")
+                                        PERIOD("id=\"p2\" start=\"PT40S\""))));
+    av_assert0(c.n_period_list == 2 && audio->period_duration == 10000);
+    av_assert0(!audio_dropped(&s, audio, 39) && audio_dropped(&s, audio, 41));
+    av_assert0(!refresh_with(&s, AD_MPD(PERIOD("id=\"p1\" start=\"PT30S\" duration=\"PT12S\"")
+                                        PERIOD("id=\"p2\" start=\"PT42S\""))));
+    av_assert0(audio->period_duration == 12000);
+    av_assert0(!audio_dropped(&s, audio, 41) && audio_dropped(&s, audio, 43));
+
+    /* The next Period has the start of the one that is read: that one has
+     * no known end, its audio stays. */
+    av_assert0(!refresh_with(&s, AD_MPD(PERIOD("id=\"p1\" start=\"PT30S\"")
+                                        PERIOD("id=\"p2\" start=\"PT30S\""))));
+    av_assert0(audio->period_duration == -1);
+    av_assert0(!audio_dropped(&s, audio, 31) && !audio_dropped(&s, audio, 43));
+
+    /* the same with a length of 0 in the manifest itself */
+    av_assert0(!refresh_with(&s, AD_MPD(PERIOD("id=\"p1\" start=\"PT30S\" duration=\"PT0S\"")
+                                        PERIOD("id=\"p2\" start=\"PT30S\""))));
+    av_assert0(audio->period_duration == 0);
+    av_assert0(!audio_dropped(&s, audio, 31));
+
+    /* the end is known again */
+    av_assert0(!refresh_with(&s, AD_MPD(PERIOD("id=\"p1\" start=\"PT30S\"")
+                                        PERIOD("id=\"p2\" start=\"PT50S\""))));
+    av_assert0(audio->period_duration == 20000);
+    av_assert0(!audio_dropped(&s, audio, 49) && audio_dropped(&s, audio, 51));
+
+    audio->ctx = NULL;
+    audio->assoc_stream = NULL;
+    audio->nb_assoc_stream = 0;
+    free_audio_list(&c);
+    free_period_list(&c.period_list, &c.n_period_list);
+    av_freep(&c.base_url);
+}
+
 int main(void)
 {
     test_seek();
@@ -343,5 +437,6 @@ int main(void)
     test_duration_live_start();
     test_subtitle_discard();
     test_live_to_static();
+    test_live_ad_break();
     return 0;
 }
