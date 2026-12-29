@@ -757,7 +757,9 @@ def main():
             name = f"seek-single-period-{number}.mp4"
             run(args.ffmpeg, "-y", "-stream_loop", "-1", "-f", "s16le",
                 "-ar", "48000", "-ac", "2", "-i", str(audio), "-t", str(duration),
-                "-c:a", "aac", str(root / name))
+                # larger than the network I/O buffer (256 KB), which would hide a
+                # file that is opened without seeking
+                "-c:a", "aac", "-b:a", "320k", str(root / name))
             period = ET.SubElement(period_seek, f"{{{ns['d']}}}Period",
                                    start=f"PT{start}S", duration=f"PT{duration}S")
             adaptation = ET.SubElement(period, f"{{{ns['d']}}}AdaptationSet",
