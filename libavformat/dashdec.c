@@ -1553,6 +1553,10 @@ static int parse_manifest_representation(AVFormatContext *s, const char *url,
                 goto free;
             fragmenturl_node = xmlNextElementSibling(fragmenturl_node);
         }
+        /* a single file is read by its demuxer like one from a BaseURL, which
+         * may have to seek in it (the index at the end, dash_seek()) */
+        if (rep->n_fragments == 1 && !rep->init_section && !c->is_live)
+            rep->fragments[0]->seekable = 1;
 
         fragment_timeline_node = find_child_node_by_name(adaptionset_segmentlist_node, "SegmentTimeline");
         if (!fragment_timeline_node)
