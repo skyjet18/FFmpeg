@@ -1966,6 +1966,9 @@ static int parse_manifest(AVFormatContext *s, const char *url, AVIOContext *in)
         /* One Period: the one with the longest duration, as before. Several
          * Periods: all of them (parse_period() for each). */
         mpd_duration = c->media_presentation_duration;
+        /* the longest Period of this manifest: what an earlier one had (an
+         * advert Period) must not be the bar for the Periods of a reload */
+        c->period_duration = 0;
         node = xmlFirstElementChild(node);
         while (node) {
             if (!av_strcasecmp(node->name, "Period")) {
@@ -2063,7 +2066,7 @@ static int parse_manifest(AVFormatContext *s, const char *url, AVIOContext *in)
         for (int i = 0; i < n_periods; i++) {
             if (periods[i].duration >= 0)
                 continue;
-            if (i + 1 < n_periods && periods[i + 1].start >= periods[i].start)
+            if (i + 1 < n_periods && periods[i + 1].start > periods[i].start)
                 periods[i].duration = periods[i + 1].start - periods[i].start;
             else if (i + 1 == n_periods && !c->is_live && mpd_duration > 0)
                 periods[i].duration = FFMAX(mpd_duration * 1000 - periods[i].start, 0);
@@ -4978,7 +4981,9 @@ static int multi_period_packet(AVFormatContext *s, struct representation *pls, A
     pts = av_rescale_q(pkt->pts != AV_NOPTS_VALUE ? pkt->pts : pkt->dts, tb, AV_TIME_BASE_Q);
 
     start = av_sat_sub64(pls->period_start * 1000, pls->ts_base);
-    end = pls->period_duration >= 0 ?
+    /* a length of 0 is not an end: a reloaded live manifest can give the
+     * Period being read and the one after it the same start for a while */
+    end = pls->period_duration > 0 ?
           av_sat_sub64((pls->period_start + pls->period_duration) * 1000, pls->ts_base) : INT64_MAX;
     if (!pls->part_checked) {
         int64_t shifted, upper = end;
