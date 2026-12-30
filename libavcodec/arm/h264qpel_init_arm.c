@@ -25,6 +25,7 @@
 #include "libavutil/attributes.h"
 #include "libavutil/arm/cpu.h"
 #include "libavcodec/h264qpel.h"
+#include "h264_10bit.h"
 
 void ff_put_h264_qpel16_mc00_neon(uint8_t *dst, const uint8_t *src, ptrdiff_t stride);
 void ff_put_h264_qpel16_mc10_neon(uint8_t *dst, const uint8_t *src, ptrdiff_t stride);
@@ -168,4 +169,8 @@ av_cold void ff_h264qpel_init_arm(H264QpelContext *c, int bit_depth)
         c->avg_h264_qpel_pixels_tab[1][14] = ff_avg_h264_qpel8_mc23_neon;
         c->avg_h264_qpel_pixels_tab[1][15] = ff_avg_h264_qpel8_mc33_neon;
     }
+#if HAVE_INTRINSICS_NEON
+    if (have_neon(cpu_flags) && (bit_depth == 9 || bit_depth == 10))
+        ff_h264qpel_init_10bit_neon(c, bit_depth);
+#endif
 }

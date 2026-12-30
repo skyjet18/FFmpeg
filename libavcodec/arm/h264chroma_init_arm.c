@@ -21,10 +21,12 @@
 
 #include <stdint.h>
 
+#include "config.h"
 #include "libavutil/attributes.h"
 #include "libavutil/cpu.h"
 #include "libavutil/arm/cpu.h"
 #include "libavcodec/h264chroma.h"
+#include "h264_10bit.h"
 
 void ff_put_h264_chroma_mc8_neon(uint8_t *dst, const uint8_t *src, ptrdiff_t stride,
                                  int h, int x, int y);
@@ -54,4 +56,8 @@ av_cold void ff_h264chroma_init_arm(H264ChromaContext *c, int bit_depth)
         c->avg_h264_chroma_pixels_tab[1] = ff_avg_h264_chroma_mc4_neon;
         c->avg_h264_chroma_pixels_tab[2] = ff_avg_h264_chroma_mc2_neon;
     }
+#if HAVE_INTRINSICS_NEON
+    if (have_neon(cpu_flags) && (bit_depth == 9 || bit_depth == 10))
+        ff_h264chroma_init_10bit_neon(c);
+#endif
 }
