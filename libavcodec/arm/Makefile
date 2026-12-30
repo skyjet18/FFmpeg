@@ -112,6 +112,9 @@ NEON-OBJS-$(CONFIG_IDCTDSP)            += arm/idctdsp_init_neon.o       \
                                           arm/simple_idct_neon.o
 NEON-OBJS-$(CONFIG_MPEGVIDEO)          += arm/mpegvideo_neon.o
 NEON-OBJS-$(CONFIG_PIXBLOCKDSP)        += arm/pixblockdsp_neon.o
+NEON-INTRINSICS-OBJS-$(HAVE_INTRINSICS_NEON) += arm/h264_10bit_neon.o
+NEON-OBJS-$(CONFIG_H264CHROMA)         += $(NEON-INTRINSICS-OBJS-yes)
+NEON-OBJS-$(CONFIG_H264QPEL)           += $(NEON-INTRINSICS-OBJS-yes)
 NEON-OBJS-$(CONFIG_VC1DSP)             += arm/vc1dsp_init_neon.o        \
                                           arm/vc1dsp_neon.o
 NEON-OBJS-$(CONFIG_VP3DSP)             += arm/vp3dsp_neon.o
